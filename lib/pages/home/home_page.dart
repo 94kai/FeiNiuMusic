@@ -699,6 +699,11 @@ class _HomePageState extends State<HomePage>
     Navigator.of(context).pushNamed(AppRoutes.favorites);
   }
 
+  /// 已缓存歌曲列表（本地已完整落盘、可离线播放）。
+  void _openCachedSongsPage() {
+    Navigator.of(context).pushNamed(AppRoutes.cachedSongs);
+  }
+
   /// 直接播放一个列表（收藏/最近播放）。列表为空时退回漫游随机播放。
   ///
   /// [source] 指定首页数据源：列表只是 10 首预览，播放时按队列上限
@@ -983,7 +988,7 @@ class _HomePageState extends State<HomePage>
                   )
                   case final Widget feedback)
                 feedback,
-              // 2. 功能入口 — 收藏 / 最近播放，各带直接播放按钮
+              // 2. 功能入口 — 最近播放 / 收藏 / 已缓存
               HomeQuickActions(
                 actions: [
                   HomeQuickAction(
@@ -1007,6 +1012,13 @@ class _HomePageState extends State<HomePage>
                       _favoriteSongs.value,
                       _HomePlaySource.favorites,
                     ),
+                  ),
+                  HomeQuickAction(
+                    icon: Icons.download_done_rounded,
+                    title: '已缓存',
+                    subtitle: '离线播放',
+                    accent: const Color(0xFF22C55E),
+                    onTap: _openCachedSongsPage,
                   ),
                 ],
               ),

@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:signals_flutter/signals_flutter.dart' hide computed;
 
+import '../../app/router/app_router.dart';
 import '../../app/services/audio/stream_cache_service.dart';
 import '../../app/services/cover_local_cache.dart';
 import '../../app/services/db/dao/song_dao.dart';
@@ -35,6 +36,7 @@ class _CacheSettingsPageState extends State<CacheSettingsPage>
   late final _lyricsCacheSize = createSignal(0);
   late final _apiCacheCount = createSignal(0);
   late final _streamCacheSize = createSignal(0);
+  late final _cachedSongCount = createSignal(0);
   late final _loading = createSignal(true);
 
   @override
@@ -49,11 +51,13 @@ class _CacheSettingsPageState extends State<CacheSettingsPage>
     final artworkSize = await _getArtworkCacheSize();
     final lyricsSize = await _getLyricsCacheSize();
     final apiCount = await _getApiCacheCount();
+    final cachedSongs = await StreamCacheService.instance.cachedFiles();
     final streamSize = await StreamCacheService.instance.totalSize();
     if (!mounted) return;
     _artworkCacheSize.value = artworkSize;
     _lyricsCacheSize.value = lyricsSize;
     _apiCacheCount.value = apiCount;
+    _cachedSongCount.value = cachedSongs.length;
     _streamCacheSize.value = streamSize;
     _loading.value = false;
   }
@@ -240,6 +244,19 @@ class _CacheSettingsPageState extends State<CacheSettingsPage>
             AppSettingSection(
               title: '缓存管理',
               children: [
+                AppSettingTile(
+                  title: '已缓存歌曲',
+                  subtitle: _loading.value
+                      ? '计算中...'
+                      : '共 ${_cachedSongCount.value} 首，可直接离线播放',
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: _loading.value
+                      ? null
+                      : () => Navigator.pushNamed(
+                          context,
+                          AppRoutes.cachedSongs,
+                        ).then((_) => _loadCacheSizes()),
+                ),
                 AppSettingTile(
                   title: '封面缓存',
                   subtitle: _loading.value

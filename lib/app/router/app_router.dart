@@ -17,6 +17,7 @@ import '../../pages/settings/app_appearance_settings_page.dart';
 import '../../pages/settings/player_controls_settings_page.dart';
 import '../../pages/settings/player_appearance_settings_page.dart';
 import '../../pages/settings/cache_settings_page.dart';
+import '../../pages/settings/cached_songs_page.dart';
 import '../../pages/settings/fn_connect_settings_page.dart';
 import '../../pages/settings/listening_stats_page.dart';
 import '../../pages/settings/backup_restore_page.dart';
@@ -63,6 +64,7 @@ class AppRoutes {
   static const playerControlsSettings = '/settings/player-controls';
   static const playerAppearanceSettings = '/settings/player-appearance';
   static const cacheSettings = '/settings/cache';
+  static const cachedSongs = '/settings/cache/songs';
   static const listeningStats = '/settings/listening-stats';
   static const listeningReport = '/settings/listening-report';
   static const backupRestore = '/settings/backup-restore';
@@ -110,6 +112,7 @@ class AppRouter {
     AppRoutes.playerAppearanceSettings: (_) =>
         const PlayerAppearanceSettingsPage(),
     AppRoutes.cacheSettings: (_) => const CacheSettingsPage(),
+    AppRoutes.cachedSongs: (_) => const CachedSongsPage(),
     AppRoutes.listeningStats: (_) => const ListeningStatsPage(),
     AppRoutes.listeningReport: (_) => const ListeningReportPage(),
     AppRoutes.backupRestore: (_) => const BackupRestorePage(),

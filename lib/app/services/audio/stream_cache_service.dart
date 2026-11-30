@@ -108,8 +108,7 @@ class StreamCacheService {
     currentSongId = null;
   }
 
-  /// 净化 songId 为合法文件名片段
-  @visibleForTesting
+  /// 净化 songId 为合法文件名片段（缓存文件名主体，反向解析也靠它）
   static String safeCacheName(String songId) {
     final cleaned = songId.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
     return cleaned.isEmpty ? 'song' : cleaned;
@@ -643,6 +642,65 @@ class StreamCacheService {
     }
   }
 
+  /// 已完整落盘的原始流缓存清单（按缓存时间倒序）。
+  ///
+  /// 只统计能本地播放的原始流文件（`<safeId>.<ext>`）：`.part`/`.mime` 旁路
+  /// 文件与转码 HLS 拼接缓存（`tc_*`）不算，前者不完整、后者不一定被当前
+  /// 引擎命中。
+  ///
+  /// 只解析目录（[_resolveDir]），**不**做在途清理与上限淘汰：打开缓存列表
+  /// 不应影响正在进行的下载。
+  Future<List<CachedAudioFile>> cachedFiles() async {
+    if (!isEnabled) return const [];
+    Directory dir;
+    try {
+      dir = await _resolveDir();
+    } catch (_) {
+      return const [];
+    }
+    final files = <CachedAudioFile>[];
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = p.basename(entity.path);
+        if (name.endsWith('.part') || name.endsWith('.mime')) continue;
+        if (name.startsWith('tc_')) continue;
+        final dot = name.lastIndexOf('.');
+        if (dot <= 0) continue;
+        try {
+          final stat = await entity.stat();
+          files.add(
+            CachedAudioFile(
+              songId: name.substring(0, dot),
+              extension: name.substring(dot + 1).toLowerCase(),
+              file: entity,
+              sizeBytes: stat.size,
+              cachedAt: stat.modified,
+            ),
+          );
+        } catch (_) {}
+      }
+    } catch (_) {}
+    files.sort((a, b) => b.cachedAt.compareTo(a.cachedAt));
+    return files;
+  }
+
+  /// 删除一份原始流缓存（连同它的 `.mime`/`.part` 旁路文件）。
+  /// 转码缓存不动，由 [invalidate] 负责整套清理。
+  Future<void> deleteCachedFile(CachedAudioFile entry) async {
+    final candidates = <File>[
+      entry.file,
+      File('${entry.file.path}.mime'),
+      File('${entry.file.path}.part'),
+    ];
+    for (final file in candidates) {
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    }
+    _formatExtensions.remove(entry.songId);
+  }
+
   /// 清空全部音频缓存（保留目录本身）
   Future<void> clearAll() async {
     try {
@@ -655,4 +713,32 @@ class StreamCacheService {
       }
     } catch (_) {}
   }
+}
+
+/// 一份已完整落盘的原始流缓存文件。
+///
+/// [songId] 为文件名主体（`safeCacheName(song.id)`），GUID 歌单 id 与文件名一致，
+/// 可直接拿去做 songId 匹配。
+class CachedAudioFile {
+  const CachedAudioFile({
+    required this.songId,
+    required this.extension,
+    required this.file,
+    required this.sizeBytes,
+    required this.cachedAt,
+  });
+
+  /// 歌曲 id（文件名净化后的形式）
+  final String songId;
+
+  /// 缓存文件真实后缀（mp3/flac/m4a…），可用于固定播放时的格式解析
+  final String extension;
+
+  final File file;
+
+  /// 文件字节数
+  final int sizeBytes;
+
+  /// 缓存落地时间（文件 mtime = 下载完成时间）
+  final DateTime cachedAt;
 }
