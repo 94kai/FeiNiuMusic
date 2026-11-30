@@ -7,8 +7,10 @@ gradle-wrapper.jar
 GeneratedPluginRegistrant.java
 .cxx/
 
-# Remember to never publicly share your keystore.
-# See https://flutter.dev/to/reference-keystore
+# 个人构建签名：密钥随仓库分发，保证不同电脑构建出的包签名一致、可互相覆盖安装。
+# 以后若需要保密发布，删掉下面两条否定规则，并把这两个文件移出仓库即可。
 key.properties
 **/*.keystore
 **/*.jks
+!key.properties
+!app/release.keystore

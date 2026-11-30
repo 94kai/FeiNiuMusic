@@ -106,7 +106,12 @@ flutter test --reporter expanded
   - runs `flutter pub get`,
   - builds release APKs split per ABI,
   - creates GitHub release assets.
-- Signing is secret-driven (`ANDROID_KEYSTORE_BASE64`, signing password/alias/key).
+- CI signing is secret-driven (`ANDROID_KEYSTORE_BASE64`, signing password/alias/key).
+- Local builds sign with the repo-bundled `android/app/release.keystore` +
+  `android/key.properties` (intentionally committed for this personal fork so
+  multiple machines produce the same signature and can upgrade-install each
+  other). Keep `applicationId`/`versionCode` conventions intact when touching
+  the signing block.
 
 ## 7) Repository-Specific Coding Conventions
 
