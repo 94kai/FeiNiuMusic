@@ -850,6 +850,7 @@ class _HomePageState extends State<HomePage>
               heroSong: heroSong,
               onPlayRoam: _playRoam,
               onRefreshRoam: _refreshRoam,
+              onOpenCachedSongs: _openCachedSongsPage,
               shortcutItems: [
                 HomeShortcutItem(
                   icon: Icons.music_note_rounded,

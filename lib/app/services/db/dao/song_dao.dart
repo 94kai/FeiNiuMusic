@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../db_constants.dart';
@@ -10,12 +11,21 @@ class SongDao {
   SongDao._();
 
   static const String cacheVersionScope = 'song_library';
+
   /// API 缓存的永久 TTL 哨兵值：ttl_ms 存 -1 表示永久（不清空、不按时间淘汰），
   /// 语义对齐「数据永久缓存，除非清空缓存或下次刷新」。
   static const int kCacheTtlPermanent = -1;
   static const int _maxIdsPerQuery = 500;
-  static List<SongEntity>? _cachedAll;
-  static Future<List<SongEntity>>? _cachedAllFuture;
+
+  final _changes = ValueNotifier<int>(0);
+
+  /// Signals after a song metadata write has committed.
+  Listenable get changes => _changes;
+
+  void _publishChange() {
+    CacheVersionStore.instance.bump(cacheVersionScope);
+    _changes.value++;
+  }
 
   Future<int> upsertSongs(List<SongEntity> songs) async {
     if (songs.isEmpty) return 0;
@@ -51,8 +61,7 @@ class SongDao {
       await batch.commit(noResult: true);
       return uniqueIds.length - existingIds.length;
     });
-    _cachedAll = null;
-    CacheVersionStore.instance.bump(cacheVersionScope);
+    _publishChange();
     return added;
   }
 
@@ -76,34 +85,50 @@ class SongDao {
     return rows.map(SongEntity.fromMap).toList();
   }
 
-  Future<List<SongEntity>> fetchAllCached() async {
-    final cached = _cachedAll;
-    if (cached != null) return cached;
-    final inflight = _cachedAllFuture;
-    if (inflight != null) return inflight;
-    final future = fetchAll();
-    _cachedAllFuture = future;
-    final list = await future;
-    _cachedAll = list;
-    _cachedAllFuture = null;
-    return list;
-  }
-
+  /// Reads current metadata for these IDs, retaining the caller's order.
   Future<List<SongEntity>> fetchByIds(List<String> ids) async {
     if (ids.isEmpty) return const [];
     final db = await DbHelper.instance.database;
-    final placeholders = List.filled(ids.length, '?').join(',');
-    final rows = await db.query(
-      DbConstants.tableSongs,
-      where: 'id IN ($placeholders)',
-      whereArgs: ids,
-    );
-    final map = <String, SongEntity>{};
-    for (final row in rows) {
-      final song = SongEntity.fromMap(row);
-      map[song.id] = song;
+    final uniqueIds = ids.toSet().toList();
+    final songs = <String, SongEntity>{};
+    for (var offset = 0; offset < uniqueIds.length; offset += _maxIdsPerQuery) {
+      final end = (offset + _maxIdsPerQuery).clamp(0, uniqueIds.length);
+      final batch = uniqueIds.sublist(offset, end);
+      final placeholders = List.filled(batch.length, '?').join(',');
+      final rows = await db.query(
+        DbConstants.tableSongs,
+        where: 'id IN ($placeholders)',
+        whereArgs: batch,
+      );
+      for (final row in rows) {
+        final song = SongEntity.fromMap(row);
+        songs[song.id] = song;
+      }
     }
-    return ids.map((id) => map[id]).whereType<SongEntity>().toList();
+    return ids.map((id) => songs[id]).whereType<SongEntity>().toList();
+  }
+
+  /// 本机累计播放次数；未记录播放的歌曲不在结果中。
+  Future<Map<String, int>> fetchPlayCountsByIds(List<String> songIds) async {
+    if (songIds.isEmpty) return const {};
+    final db = await DbHelper.instance.database;
+    final ids = songIds.toSet().toList();
+    final counts = <String, int>{};
+    for (var offset = 0; offset < ids.length; offset += _maxIdsPerQuery) {
+      final end = (offset + _maxIdsPerQuery).clamp(0, ids.length);
+      final batch = ids.sublist(offset, end);
+      final placeholders = List.filled(batch.length, '?').join(',');
+      final rows = await db.query(
+        DbConstants.tableSongStats,
+        columns: ['songId', 'playCount'],
+        where: 'songId IN ($placeholders)',
+        whereArgs: batch,
+      );
+      for (final row in rows) {
+        counts[row['songId'] as String] = row['playCount'] as int;
+      }
+    }
+    return counts;
   }
 
   Future<int> deleteByIds(List<String> ids) async {
@@ -115,18 +140,13 @@ class SongDao {
       where: 'id IN ($placeholders)',
       whereArgs: ids,
     );
-    _cachedAll = null;
-    CacheVersionStore.instance.bump(cacheVersionScope);
+    _publishChange();
     return result;
   }
 
   // region API 缓存
 
-  Future<void> cacheApiResponse(
-    String key,
-    String json, {
-    int? ttlMs,
-  }) async {
+  Future<void> cacheApiResponse(String key, String json, {int? ttlMs}) async {
     final db = await DbHelper.instance.database;
     final now = DateTime.now().millisecondsSinceEpoch;
     await db.insert(DbConstants.tableApiCache, {

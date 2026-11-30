@@ -31,6 +31,7 @@ class HomeLargeLayout extends StatelessWidget {
   final VoidCallback onPlayRoam;
   final VoidCallback onRefreshRoam;
   final List<HomeShortcutItem> shortcutItems;
+  final VoidCallback onOpenCachedSongs;
   final List<SongEntity> recentSongs;
   final VoidCallback onPlayRecent;
   final VoidCallback onOpenRecent;
@@ -57,6 +58,7 @@ class HomeLargeLayout extends StatelessWidget {
     required this.onPlayRoam,
     required this.onRefreshRoam,
     required this.shortcutItems,
+    required this.onOpenCachedSongs,
     required this.recentSongs,
     required this.onPlayRecent,
     required this.onOpenRecent,
@@ -89,6 +91,21 @@ class HomeLargeLayout extends StatelessWidget {
     final scale = AppLayoutSettings.tvMode.value
         ? TvLayout.uiScale(context)
         : 1.0;
+    final shortcuts = _LargeCard(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          HomeShortcutMenu(items: shortcutItems, grid2x2: true),
+          SizedBox(height: 8 * scale),
+          OutlinedButton.icon(
+            onPressed: onOpenCachedSongs,
+            icon: const Icon(Icons.download_done_rounded),
+            label: const Text('已缓存'),
+          ),
+        ],
+      ),
+    );
     return LayoutBuilder(
       builder: (context, constraints) {
         final textScale = MediaQuery.textScalerOf(context).scale(17) / 17;
@@ -127,16 +144,7 @@ class HomeLargeLayout extends StatelessWidget {
                         ),
                       ),
                       SizedBox(width: 16 * scale),
-                      Expanded(
-                        flex: 3,
-                        child: _LargeCard(
-                          padding: const EdgeInsets.all(14),
-                          child: HomeShortcutMenu(
-                            items: shortcutItems,
-                            grid2x2: true,
-                          ),
-                        ),
-                      ),
+                      Expanded(flex: 3, child: shortcuts),
                     ],
                   ),
                 )
@@ -148,16 +156,10 @@ class HomeLargeLayout extends StatelessWidget {
                   height: 240 * layoutScale,
                 ),
                 SizedBox(height: 16 * scale),
-                _LargeCard(
-                  padding: const EdgeInsets.all(14),
-                  child: HomeShortcutMenu(items: shortcutItems, grid2x2: true),
-                ),
+                shortcuts,
               ]
             else
-              _LargeCard(
-                padding: const EdgeInsets.all(14),
-                child: HomeShortcutMenu(items: shortcutItems, grid2x2: true),
-              ),
+              shortcuts,
             SizedBox(height: 16 * scale),
             // 2. 按缩放后的最小卡片宽度换行，避免文字和操作按钮互相挤压。
             // 固定行高（外层整页 ListView 纵滚，底部推荐歌单/专辑在其下方），

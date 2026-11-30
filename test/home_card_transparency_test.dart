@@ -175,6 +175,7 @@ void main() {
               onPlayRoam: () {},
               onRefreshRoam: () {},
               shortcutItems: _items,
+              onOpenCachedSongs: () {},
               recentSongs: const [],
               onPlayRecent: () {},
               onOpenRecent: () {},

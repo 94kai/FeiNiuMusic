@@ -27,6 +27,7 @@ class SearchPage extends StatefulWidget {
 }
 
 class _SearchPageState extends State<SearchPage> {
+  static const _trackPageSize = 50;
   final TextEditingController _controller = TextEditingController();
   final FeiNiuApiClient _api = FeiNiuApiClient.instance;
   final FeiNiuTrackService _trackService = FeiNiuTrackService.instance;
@@ -47,6 +48,7 @@ class _SearchPageState extends State<SearchPage> {
 
   // 搜索结果
   List<SongEntity> _songs = [];
+  int _trackTotal = 0;
   List<FeiNiuAlbum> _albums = [];
   List<FeiNiuArtist> _artists = [];
 
@@ -66,6 +68,7 @@ class _SearchPageState extends State<SearchPage> {
     setState(() {
       _query = value;
       _songs = [];
+      _trackTotal = 0;
       _albums = [];
       _artists = [];
       _searching = value.trim().isNotEmpty;
@@ -82,6 +85,7 @@ class _SearchPageState extends State<SearchPage> {
     if (q.isEmpty) {
       setState(() {
         _songs = [];
+        _trackTotal = 0;
         _albums = [];
         _artists = [];
         _searching = false;
@@ -98,7 +102,12 @@ class _SearchPageState extends State<SearchPage> {
     try {
       // 并行请求三个搜索接口
       final results = await Future.wait([
-        _api.searchTrack(query: q, page: 1, size: 50, cancelToken: cancelToken),
+        _api.searchTrack(
+          query: q,
+          page: 1,
+          size: _trackPageSize,
+          cancelToken: cancelToken,
+        ),
         _api.searchAlbum(query: q, page: 1, size: 24, cancelToken: cancelToken),
         _api.searchArtist(
           query: q,
@@ -123,6 +132,7 @@ class _SearchPageState extends State<SearchPage> {
 
       setState(() {
         _songs = songs;
+        _trackTotal = trackPage.total;
         _albums = albumPage.list;
         _artists = artistPage.list;
         _searching = false;
@@ -136,6 +146,7 @@ class _SearchPageState extends State<SearchPage> {
       debugPrint('[SearchPage] search failed: $e\n$stack');
       setState(() {
         _songs = [];
+        _trackTotal = 0;
         _albums = [];
         _artists = [];
         _searching = false;
@@ -152,7 +163,7 @@ class _SearchPageState extends State<SearchPage> {
     final pageData = await _api.searchTrack(
       query: query,
       page: page + 1,
-      size: 50,
+      size: _trackPageSize,
     );
     return pageData.list.map((t) {
       final entity = _trackService.trackToSongEntity(t);
@@ -166,10 +177,17 @@ class _SearchPageState extends State<SearchPage> {
   void _playSong(int index) {
     if (_songs.isEmpty) return;
     final query = _query.trim();
+    // 页数按服务端的总结果数计算，不能用去重后的队列长度推断。
+    // API 缺失 total 时解析为 0；此时由空页或无新增歌曲结束填充。
+    final maxAdditionalPages = _trackTotal > 0
+        ? (_trackTotal - 1) ~/ _trackPageSize
+        : null;
     _player.playQueueFilledToLimit(
       _songs,
       index,
       fetchMore: (page) => _fetchSearchPage(page, query),
+      maxAdditionalPages: maxAdditionalPages,
+      deduplicateById: true,
     );
   }
 

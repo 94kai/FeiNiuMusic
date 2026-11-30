@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../debug_log_service.dart';
 import '../feiniu/api_client.dart';
 import '../feiniu/transcode_service.dart';
 import '../../state/settings_cache_state.dart';
@@ -32,7 +33,8 @@ class StreamCacheService {
   static const String legacyDirName = 'stream_cache';
 
   /// 旧版缓存目录是否已清理的持久化标记（SharedPreferences）。
-  static const String _prefsLegacyCleanupDone = 'stream_cache_legacy_cleanup_done';
+  static const String _prefsLegacyCleanupDone =
+      'stream_cache_legacy_cleanup_done';
 
   /// 兜底扩展名（无法确认格式时的默认后缀）。
   static const String defaultExtension = 'mp3';
@@ -43,9 +45,19 @@ class StreamCacheService {
   final Map<String, StreamAudioCacheSource> _sources = {};
   Directory? _dir;
   Future<void>? _initFuture;
+  Future<void>? _staleCleanup;
+  final Set<String> _transcodeDownloads = {};
+  final _cachedFilesRevision = ValueNotifier<int>(0);
+
+  /// Signals when a complete original file is published or evicted.
+  Listenable get cachedFilesChanges => _cachedFilesRevision;
 
   /// 当前播放歌曲 id —— 由 PlayerService 每次切歌时设置（避免服务间循环依赖）。
   String? currentSongId;
+
+  void _trace(String songId, String message) {
+    DebugLogService.instance.add('[AudioCache] id=$songId $message');
+  }
 
   StreamCacheService._internal() {
     AppCacheSettings.cacheLimitMb.addListener(_onLimitChanged);
@@ -55,10 +67,11 @@ class StreamCacheService {
   bool get isEnabled => AppCacheSettings.cacheLimitMb.value > 0;
 
   Future<Directory> _ensureDir() async {
-    await _resolveDir();
-    await _cleanupStaleParts(_dir!);
+    final dir = await _resolveDir();
+    // 所有首次写入者共用同一个清理任务；后续不会扫到本次运行的在途文件。
+    await (_staleCleanup ??= _cleanupStaleFiles(dir));
     await evictIfNeeded();
-    return _dir!;
+    return dir;
   }
 
   /// 仅解析缓存目录（含建目录），不做任何扫描/淘汰维护。
@@ -94,6 +107,7 @@ class StreamCacheService {
     if (!await dir.exists()) await dir.create(recursive: true);
     _dir = dir;
     _initFuture = Future<void>.value();
+    _staleCleanup = null;
   }
 
   @visibleForTesting
@@ -105,6 +119,8 @@ class StreamCacheService {
     _activeDownloads = 0;
     _dir = null;
     _initFuture = null;
+    _staleCleanup = null;
+    _transcodeDownloads.clear();
     currentSongId = null;
   }
 
@@ -141,9 +157,11 @@ class StreamCacheService {
   String? extensionForSongSync(SongEntity song) {
     final cached = _formatExtensions[song.id];
     if (cached != null) return cached;
-    final ext = _extensionForFormat(song.format) ?? _extensionForFormat(
-      FeiNiuTranscodeService.instance.resolvedFormatForSync(song),
-    );
+    final ext =
+        _extensionForFormat(song.format) ??
+        _extensionForFormat(
+          FeiNiuTranscodeService.instance.resolvedFormatForSync(song),
+        );
     if (ext != null) _formatExtensions[song.id] = ext;
     return ext;
   }
@@ -178,7 +196,9 @@ class StreamCacheService {
     final m = mime.trim().toLowerCase();
     if (m.contains('flac')) return 'flac';
     if (m.contains('mp3') || m.contains('mpeg')) return 'mp3';
-    if (m.contains('m4a') || m.contains('aac') || m.contains('mp4')) return 'm4a';
+    if (m.contains('m4a') || m.contains('aac') || m.contains('mp4')) {
+      return 'm4a';
+    }
     if (m.contains('ogg')) return 'ogg';
     if (m.contains('wav') || m.contains('wave')) return 'wav';
     if (m.contains('dsd') || m.contains('dsf')) return 'dsf';
@@ -227,8 +247,8 @@ class StreamCacheService {
   }) async {
     if (!isEnabled) return null;
     await _resolveDir();
-    final resolved = ext ??
-        (song != null ? await extensionForSong(song) : defaultExtension);
+    final resolved =
+        ext ?? (song != null ? await extensionForSong(song) : defaultExtension);
     final file = _cacheFileFor(songId, resolved);
     if (await file.exists()) return file;
     // 兼容历史 `.mp3` 后缀缓存（改名前的旧文件）
@@ -264,43 +284,53 @@ class StreamCacheService {
   /// 完整文件（fire-and-forget，不阻塞播放）。
   ///
   /// 首次播放转码 HLS 完成后调用；第二次起命中本地 [transcodeCompleteFileFor]
-  /// 零流量。失败静默忽略（保留半截文件在 `.part`，下次重试前清理）。
-  void cacheTranscodedSong(String songId, String codec, String hlsUrl) {
-    if (!isEnabled) return;
-    unawaited(_cacheTranscodedSongAsync(songId, codec, hlsUrl));
-  }
-
-  Future<void> _cacheTranscodedSongAsync(
+  /// 零流量。失败会清理本次的 `.part`，不影响播放。
+  Future<void> cacheTranscodedSong(
     String songId,
     String codec,
     String hlsUrl,
   ) async {
+    if (!isEnabled) return;
+    File? partFile;
+    String? ownedPath;
+    RandomAccessFile? output;
     try {
       await _ensureDir();
       final finalFile = File('${_transcodeFileBase(songId, codec)}.mp4');
-      if (await finalFile.exists()) return; // 已缓存
-      final partFile = File('${finalFile.path}.part');
-      final raf = await partFile.open(mode: FileMode.write);
-      try {
-        final m3u8 = await FeiNiuApiClient.instance.fetchM3u8Text(hlsUrl);
-        if (m3u8 == null) return;
-        for (final uri in _parseTranscodeM3u8(m3u8, hlsUrl)) {
-          final bytes = await FeiNiuApiClient.instance.fetchBytes(uri);
-          if (bytes == null) return; // 任一失败 → 不写半截完整文件
-          await raf.writeFrom(bytes);
-        }
-        await raf.close();
-        await partFile.rename(finalFile.path);
-        unawaited(evictIfNeeded());
-      } catch (_) {
-        try {
-          await raf.close();
-        } catch (_) {}
-        try {
-          if (await partFile.exists()) await partFile.delete();
-        } catch (_) {}
+      if (finalFile.existsSync() || !_transcodeDownloads.add(finalFile.path)) {
+        return;
       }
-    } catch (_) {}
+      ownedPath = finalFile.path;
+      final api = FeiNiuApiClient.instance;
+      final m3u8 = await api.fetchM3u8Text(hlsUrl);
+      if (m3u8 == null) return;
+      final segments = _parseTranscodeM3u8(m3u8, hlsUrl);
+      if (segments.isEmpty) return;
+      partFile = File('${finalFile.path}.part');
+      output = await partFile.open(mode: FileMode.write);
+      for (final uri in segments) {
+        final bytes = await api.fetchBytes(uri);
+        if (bytes == null || bytes.isEmpty) return;
+        await output.writeFrom(bytes);
+      }
+      await output.close();
+      output = null;
+      await partFile.rename(finalFile.path);
+      partFile = null;
+      unawaited(evictIfNeeded());
+    } catch (error) {
+      debugPrint('[StreamCache] 转码缓存失败: ${error.runtimeType}');
+    } finally {
+      try {
+        await output?.close();
+      } catch (_) {}
+      try {
+        if (partFile != null && await partFile.exists()) {
+          await partFile.delete();
+        }
+      } catch (_) {}
+      if (ownedPath != null) _transcodeDownloads.remove(ownedPath);
+    }
   }
 
   /// 解析转码 VOD m3u8 的分片顺序（init.mp4 + 各 media segment），并解析为
@@ -341,8 +371,12 @@ class StreamCacheService {
     // SDK shouldCopyHeaderOnRedirect 仅同 scheme+port 复制 Cookie，跨主机
     // 跟随 302 会丢 music-token → 401 → 播放转圈；用解析后的最终 URL 下载
     // 绕开重定向差异。失败时 resolveStreamUrl 静默回退原始 URL，行为不变。
-    final resolved = await FeiNiuApiClient.instance
-        .resolveStreamUrl(FeiNiuApiClient.instance.streamUrl(song.id));
+    final resolved = await FeiNiuApiClient.instance.resolveStreamUrl(
+      FeiNiuApiClient.instance.streamUrl(song.id),
+    );
+    // await 期间播放器和预缓存可能同时解析了同一首歌，只发布一个写入者。
+    final shared = _sources[song.id];
+    if (shared != null) return shared;
     final source = StreamAudioCacheSource(
       songId: song.id,
       uri: Uri.parse(resolved.url),
@@ -351,10 +385,16 @@ class StreamCacheService {
     );
     _sources[song.id] = source;
     // 下载完成（无论成败）后移出注册表并尝试淘汰
-    unawaited(source.downloadDone.then(
-      (_) => _onSourceFinished(song.id),
-      onError: (_) => _onSourceFinished(song.id),
-    ));
+    unawaited(
+      source.downloadDone.then(
+        (_) {
+          _onSourceFinished(song.id);
+          // downloadDone succeeds only after the .part file is renamed.
+          _cachedFilesRevision.value++;
+        },
+        onError: (_) => _onSourceFinished(song.id),
+      ),
+    );
     return source;
   }
 
@@ -365,6 +405,7 @@ class StreamCacheService {
 
   /// 删除某首歌的缓存（完整文件 + .part + .mime），用于播放出错后的强制刷新
   Future<void> invalidate(String songId) async {
+    _trace(songId, 'invalidate');
     await _ensureDir();
     _sources.remove(songId);
     final base = _cacheFileBaseFor(songId);
@@ -374,7 +415,19 @@ class StreamCacheService {
       File('$base.mime'),
     ];
     // 历史/其它后缀的完整文件也一并清除
-    for (final ext in ['mp3', 'flac', 'm4a', 'ogg', 'wav', 'dsf', 'dff', 'ape', 'wma', 'aiff', 'dts']) {
+    for (final ext in [
+      'mp3',
+      'flac',
+      'm4a',
+      'ogg',
+      'wav',
+      'dsf',
+      'dff',
+      'ape',
+      'wma',
+      'aiff',
+      'dts',
+    ]) {
       final f = File(_cacheFileFor(songId, ext).path);
       if (!candidates.contains(f)) candidates.add(f);
     }
@@ -408,6 +461,7 @@ class StreamCacheService {
   /// 受 [AppCacheSettings.precacheNextSong] 开关控制（用于"缓存下一首"链）。
   void precacheSong(SongEntity song) {
     if (!isEnabled || !AppCacheSettings.precacheNextSong.value) return;
+    _trace(song.id, 'cache-request origin=next format=${song.format}');
     unawaited(_precacheSongAsync(song));
   }
 
@@ -418,7 +472,11 @@ class StreamCacheService {
   /// 同一首命中 `Media(file)` 秒播。该方法是 media_kit 播放的基础缓存，不依赖
   /// 用户是否开启"缓存下一首"。仅受全局缓存开关 [isEnabled] 控制。
   void cacheSong(SongEntity song) {
-    if (!isEnabled) return;
+    if (!isEnabled) {
+      _trace(song.id, 'cache-skip origin=current reason=disabled');
+      return;
+    }
+    _trace(song.id, 'cache-request origin=current format=${song.format}');
     unawaited(_precacheSongAsync(song));
   }
 
@@ -434,11 +492,25 @@ class StreamCacheService {
   Future<void> _precacheSongAsync(SongEntity song) {
     return _scheduleDownload(song.id, () async {
       try {
+        if (await completeFileFor(song.id, song: song) != null) {
+          _trace(song.id, 'cache-hit existing-file');
+          return;
+        }
         final source = await sourceForSong(song);
-        if (source.isComplete) return;
+        if (source.isComplete) {
+          _trace(song.id, 'cache-hit existing-file');
+          return;
+        }
         await source.precache();
-      } catch (_) {
-        // 预缓存失败静默忽略（不影响播放）
+      } catch (error) {
+        // 不输出请求 URL 或认证信息，不影响播放。
+        final code = error is FileSystemException
+            ? error.osError?.errorCode
+            : null;
+        _trace(
+          song.id,
+          'cache-task-failed error=${error.runtimeType} errno=$code',
+        );
       }
     });
   }
@@ -449,11 +521,18 @@ class StreamCacheService {
   ) async {
     // 活跃或已排队的相同曲目只保留一个任务。GUID 在当前飞牛音乐库内唯一；
     // 这也避免播放队列重载时重复闭包长期堆积。
-    if (!_scheduledDownloadIds.add(songId)) return;
+    if (!_scheduledDownloadIds.add(songId)) {
+      _trace(songId, 'queue-dedup');
+      return;
+    }
 
     final done = Completer<void>();
     Future<void> run() async {
       _activeDownloads++;
+      _trace(
+        songId,
+        'queue-start active=$_activeDownloads pending=${_pendingDownloads.length}',
+      );
       try {
         await download();
         done.complete();
@@ -470,6 +549,10 @@ class StreamCacheService {
       unawaited(run());
     } else {
       _pendingDownloads.add(run);
+      _trace(
+        songId,
+        'queue-wait active=$_activeDownloads pending=${_pendingDownloads.length}',
+      );
     }
     await done.future;
   }
@@ -489,10 +572,7 @@ class StreamCacheService {
 
   /// 链式预缓存的等待节点：等待某首歌缓存下载完成。
   /// 已完整 → 立即返回；有在途下载 → join；无下载 → 返回（链不启动）。
-  Future<void> waitForComplete(
-    String songId, {
-    SongEntity? song,
-  }) async {
+  Future<void> waitForComplete(String songId, {SongEntity? song}) async {
     if (!isEnabled) return;
     if (await completeFileFor(songId, song: song) != null) return;
     final source = _sources[songId];
@@ -543,31 +623,34 @@ class StreamCacheService {
     entries.sort((a, b) {
       int compare(a, b) {
         try {
-          return a.statSync().modified
-              .compareTo(b.statSync().modified);
+          return a.statSync().modified.compareTo(b.statSync().modified);
         } catch (_) {
           return 0;
         }
       }
+
       return compare(a, b);
     });
 
+    var removedCompleteFile = false;
     for (final file in entries) {
       if (total <= limitBytes) break;
       final stem = _stemFromCacheName(p.basename(file.path));
       try {
-        total -= await file.length();
+        final bytes = await file.length();
+        total -= bytes;
         await file.delete();
+        if (!p.basename(file.path).startsWith('tc_')) removedCompleteFile = true;
+        _trace(stem, 'cache-evicted reason=quota bytes=$bytes');
         // 顺带删除 .mime 旁路文件
         final mime = File('${file.path}.mime');
         if (await mime.exists()) await mime.delete();
-        _sources.removeWhere(
-          (id, _) => safeCacheName(id) == stem,
-        );
+        _sources.removeWhere((id, _) => safeCacheName(id) == stem);
       } catch (_) {
         // Windows 打开中的文件删除会失败，静默跳过
       }
     }
+    if (removedCompleteFile) _cachedFilesRevision.value++;
   }
 
   /// 从缓存文件名剥离扩展名，得到 songId 净化名（`<name>.mp3`/`<name>.flac`…）。
@@ -581,15 +664,19 @@ class StreamCacheService {
     unawaited(evictIfNeeded());
   }
 
-  /// 清理崩溃残留的 `.part` 临时文件
-  Future<void> _cleanupStaleParts(Directory dir) async {
+  /// 首次写入前清理上次运行遗留的临时文件和无音频的类型记录。
+  Future<void> _cleanupStaleFiles(Directory dir) async {
     try {
       await for (final entity in dir.list(followLinks: false)) {
-        if (entity is File && entity.path.endsWith('.part')) {
-          try {
+        if (entity is! File) continue;
+        final path = entity.path;
+        try {
+          if (path.endsWith('.part') ||
+              (path.endsWith('.mime') &&
+                  !await File(p.withoutExtension(path)).exists())) {
             await entity.delete();
-          } catch (_) {}
-        }
+          }
+        } catch (_) {}
       }
     } catch (_) {}
   }
@@ -651,20 +738,37 @@ class StreamCacheService {
   /// 只解析目录（[_resolveDir]），**不**做在途清理与上限淘汰：打开缓存列表
   /// 不应影响正在进行的下载。
   Future<List<CachedAudioFile>> cachedFiles() async {
-    if (!isEnabled) return const [];
+    final logs = DebugLogService.instance;
+    if (!isEnabled) {
+      logs.add('[AudioCache] disk-scan skipped reason=disabled');
+      return const [];
+    }
     Directory dir;
     try {
       dir = await _resolveDir();
-    } catch (_) {
+    } catch (error) {
+      logs.add(
+        '[AudioCache] disk-scan resolve-failed error=${error.runtimeType}',
+      );
       return const [];
     }
     final files = <CachedAudioFile>[];
+    var parts = 0;
+    var transcodes = 0;
+    var statFailures = 0;
     try {
       await for (final entity in dir.list(followLinks: false)) {
         if (entity is! File) continue;
         final name = p.basename(entity.path);
-        if (name.endsWith('.part') || name.endsWith('.mime')) continue;
-        if (name.startsWith('tc_')) continue;
+        if (name.endsWith('.part')) {
+          parts++;
+          continue;
+        }
+        if (name.endsWith('.mime')) continue;
+        if (name.startsWith('tc_')) {
+          transcodes++;
+          continue;
+        }
         final dot = name.lastIndexOf('.');
         if (dot <= 0) continue;
         try {
@@ -678,9 +782,17 @@ class StreamCacheService {
               cachedAt: stat.modified,
             ),
           );
-        } catch (_) {}
+        } catch (_) {
+          statFailures++;
+        }
       }
-    } catch (_) {}
+    } catch (error) {
+      logs.add('[AudioCache] disk-scan failed error=${error.runtimeType}');
+    }
+    logs.add(
+      '[AudioCache] disk-scan complete=${files.length} parts=$parts '
+      'transcodes=$transcodes statFailures=$statFailures',
+    );
     files.sort((a, b) => b.cachedAt.compareTo(a.cachedAt));
     return files;
   }

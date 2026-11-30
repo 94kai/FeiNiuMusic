@@ -21,9 +21,14 @@ const _song = SongEntity(
   durationMs: 123000,
 );
 
-Widget _home({Map<HomeSection, Widget> feedback = const {}}) => HomeLargeLayout(
+Widget _home({
+  Map<HomeSection, Widget> feedback = const {},
+  VoidCallback onOpenCachedSongs = _noop,
+  SongEntity? heroSong = _song,
+}) => HomeLargeLayout(
   sectionFeedback: feedback,
-  heroSong: _song,
+  heroSong: heroSong,
+  onOpenCachedSongs: onOpenCachedSongs,
   onPlayRoam: _noop,
   onRefreshRoam: _noop,
   shortcutItems: [
@@ -66,6 +71,38 @@ void main() {
   });
   tearDown(AppLayoutSettings.resetForTest);
 
+  for (final width in [800.0, 1200.0]) {
+    for (final heroSong in [_song, null]) {
+      testWidgets('桌面首页 $width / 有漫游 ${heroSong != null} 可打开已缓存', (
+        tester,
+      ) async {
+        AppLayoutSettings.tvMode.value = false;
+        tester.view.physicalSize = Size(width, 750);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => _home(
+                  heroSong: heroSong,
+                  onOpenCachedSongs: () =>
+                      Navigator.pushNamed(context, '/cache'),
+                ),
+              ),
+            ),
+            routes: {'/cache': (_) => const Scaffold(body: Text('已缓存歌曲'))},
+          ),
+        );
+        final entry = find.text('已缓存');
+        expect(entry.hitTestable(), findsOneWidget);
+        await tester.tap(entry);
+        await tester.pumpAndSettle();
+        expect(find.text('已缓存歌曲'), findsOneWidget);
+      });
+    }
+  }
+
   for (final size in [
     const Size(800, 480),
     const Size(1024, 600),
@@ -80,8 +117,9 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(
             builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context)
-                  .copyWith(textScaler: TextScaler.linear(textScale)),
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: TextScaler.linear(textScale)),
               child: TvUiScale(child: child!),
             ),
             home: Scaffold(
@@ -151,8 +189,9 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         builder: (context, child) => MediaQuery(
-          data: MediaQuery.of(context)
-              .copyWith(textScaler: TextScaler.linear(1.5)),
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: TextScaler.linear(1.5)),
           child: child!,
         ),
         home: Scaffold(
@@ -184,8 +223,9 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         builder: (context, child) => MediaQuery(
-          data: MediaQuery.of(context)
-              .copyWith(textScaler: TextScaler.linear(1.5)),
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: TextScaler.linear(1.5)),
           child: child!,
         ),
         home: Scaffold(

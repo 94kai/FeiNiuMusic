@@ -8,6 +8,8 @@ import 'dart:math';
 
 import 'package:just_audio/just_audio.dart';
 
+import '../debug_log_service.dart';
+
 /// 自研音频流缓存源 —— 扩展 [StreamAudioSource]
 ///
 /// 播放/预缓存时把远端音频流完整下载到本地文件，同时在下载过程中服务 just_audio
@@ -44,12 +46,18 @@ class StreamAudioCacheSource extends StreamAudioSource {
   final List<_InProgressCacheResponse> _inProgressResponses = [];
   final Completer<void> _downloadCompleter = Completer<void>();
 
+  static const _readTimeout = Duration(seconds: 60);
   Future<void>? _downloadFuture;
   int _progress = 0;
   int? _sourceLength;
   String _contentType = 'audio/mpeg';
   bool _downloading = false;
   bool _completed = false;
+  String _downloadStage = 'connect';
+
+  void _trace(String message) {
+    DebugLogService.instance.add('[AudioCache] id=$songId $message');
+  }
 
   StreamAudioCacheSource({
     required this.songId,
@@ -57,8 +65,8 @@ class StreamAudioCacheSource extends StreamAudioSource {
     required this.headers,
     required this.cacheFile,
     super.tag,
-  })  : partFile = File('${cacheFile.path}.part'),
-        mimeFile = File('${cacheFile.path}.mime');
+  }) : partFile = File('${cacheFile.path}.part'),
+       mimeFile = File('${cacheFile.path}.mime');
 
   bool get isDownloading => _downloading;
   bool get isComplete => _completed || cacheFile.existsSync();
@@ -80,12 +88,26 @@ class StreamAudioCacheSource extends StreamAudioSource {
 
   Future<void> _runDownload() async {
     _downloading = true;
+    final timer = Stopwatch()..start();
+    _trace('download-start');
     try {
       await _downloadToFile();
+      _trace('download-done bytes=$_progress ms=${timer.elapsedMilliseconds}');
     } catch (e, st) {
-      // 下载失败：清理临时文件、fail 所有在途请求、报告失败并允许重试
+      final errno = e is FileSystemException ? e.osError?.errorCode : null;
+      _trace(
+        'download-failed stage=$_downloadStage error=${e.runtimeType} '
+        'errno=$errno bytes=$_progress expected=$_sourceLength '
+        'ms=${timer.elapsedMilliseconds}',
+      );
+      // 写入句柄已关闭；仅清理本次下载的文件，保留已完成音频的类型记录。
       try {
         if (partFile.existsSync()) partFile.deleteSync();
+      } catch (_) {}
+      try {
+        if (!cacheFile.existsSync() && mimeFile.existsSync()) {
+          mimeFile.deleteSync();
+        }
       } catch (_) {}
       for (final req in _requests) {
         req.fail(e, st);
@@ -102,7 +124,6 @@ class StreamAudioCacheSource extends StreamAudioSource {
       if (!_downloadCompleter.isCompleted) {
         _downloadCompleter.completeError(e, st);
       }
-      _downloadFuture = null; // 允许后续重试
     } finally {
       _downloading = false;
     }
@@ -121,18 +142,30 @@ class StreamAudioCacheSource extends StreamAudioSource {
       for (final entry in headers.entries) {
         httpRequest.headers.set(entry.key, entry.value);
       }
-      final response = await httpRequest.close();
+      _downloadStage = 'headers';
+      final response = await httpRequest.close().timeout(_readTimeout);
+      _trace(
+        'download-response status=${response.statusCode} '
+        'contentLength=${response.contentLength} '
+        'redirects=${response.redirects.length} '
+        'mime=${response.headers.contentType?.mimeType}',
+      );
       if (response.statusCode != 200) {
         throw Exception('HTTP Status Error: ${response.statusCode}');
       }
+      _downloadStage = 'prepare-part';
       partFile.createSync(recursive: true);
       sink = partFile.openWrite();
-      _sourceLength = response.contentLength == -1 ? null : response.contentLength;
+      sink.done.ignore(); // flush()/close() 仍会把写入错误交给下载循环。
+      _sourceLength = response.contentLength == -1
+          ? null
+          : response.contentLength;
       _contentType = response.headers.contentType.toString();
       await mimeFile.writeAsString(_contentType);
       _progress = 0;
 
-      await for (final data in response) {
+      _downloadStage = 'read-body';
+      await for (final data in response.timeout(_readTimeout)) {
         _progress += data.length;
         sink.add(data);
 
@@ -140,16 +173,19 @@ class StreamAudioCacheSource extends StreamAudioSource {
         for (var cacheResponse in _inProgressResponses) {
           final end = cacheResponse.end;
           if (end != null && _progress >= end) {
-            final subEnd =
-                min(data.length, max(0, data.length - (_progress - end)));
+            final subEnd = min(
+              data.length,
+              max(0, data.length - (_progress - end)),
+            );
             cacheResponse.controller.add(data.sublist(0, subEnd));
             cacheResponse.controller.close();
           } else {
             cacheResponse.controller.add(data);
           }
         }
-        _inProgressResponses
-            .removeWhere((element) => element.controller.isClosed);
+        _inProgressResponses.removeWhere(
+          (element) => element.controller.isClosed,
+        );
 
         if (_requests.isEmpty) continue;
 
@@ -173,23 +209,25 @@ class StreamAudioCacheSource extends StreamAudioSource {
             responseStream = partFile.openRead(effectiveStart, effectiveEnd);
           } else {
             // 部分覆盖 → 已缓存部分 + 进行中下载流拼接
-            final cacheResponse =
-                _InProgressCacheResponse(end: effectiveEnd);
+            final cacheResponse = _InProgressCacheResponse(end: effectiveEnd);
             _inProgressResponses.add(cacheResponse);
             responseStream = _concatStreams([
               partFile.openRead(effectiveStart, _progress),
               cacheResponse.controller.stream,
             ]);
           }
-          request.complete(StreamAudioResponse(
-            rangeRequestsSupported: true,
-            sourceLength: request.start != null ? _sourceLength : null,
-            contentLength:
-                effectiveEnd != null ? effectiveEnd - effectiveStart : null,
-            offset: request.start,
-            contentType: _contentType,
-            stream: responseStream.asBroadcastStream(),
-          ));
+          request.complete(
+            StreamAudioResponse(
+              rangeRequestsSupported: true,
+              sourceLength: request.start != null ? _sourceLength : null,
+              contentLength: effectiveEnd != null
+                  ? effectiveEnd - effectiveStart
+                  : null,
+              offset: request.start,
+              contentType: _contentType,
+              stream: responseStream.asBroadcastStream(),
+            ),
+          );
         }
 
         for (final request in notReadyRequests) {
@@ -200,6 +238,11 @@ class StreamAudioCacheSource extends StreamAudioSource {
         }
       }
 
+      _downloadStage = 'validate-length';
+      if (_progress == 0 ||
+          (_sourceLength != null && _progress != _sourceLength)) {
+        throw const HttpException('Incomplete audio cache download');
+      }
       // 下载完成：关闭进行中响应、原子改名、报告完成
       for (var cacheResponse in _inProgressResponses) {
         if (!cacheResponse.controller.isClosed) {
@@ -207,8 +250,10 @@ class StreamAudioCacheSource extends StreamAudioSource {
         }
       }
       _inProgressResponses.clear();
+      _downloadStage = 'close-part';
       await sink.close();
       sink = null;
+      _downloadStage = 'rename-part';
       partFile.renameSync(cacheFile.path);
       _completed = true;
       if (!_downloadCompleter.isCompleted) {
@@ -243,14 +288,16 @@ class StreamAudioCacheSource extends StreamAudioSource {
       if (response.statusCode != 206) {
         throw Exception('HTTP Status Error: ${response.statusCode}');
       }
-      request.complete(StreamAudioResponse(
-        rangeRequestsSupported: true,
-        sourceLength: _sourceLength,
-        contentLength: end != null ? end - start : null,
-        offset: start,
-        contentType: _contentType,
-        stream: response.asBroadcastStream(),
-      ));
+      request.complete(
+        StreamAudioResponse(
+          rangeRequestsSupported: true,
+          sourceLength: _sourceLength,
+          contentLength: end != null ? end - start : null,
+          offset: start,
+          contentType: _contentType,
+          stream: response.asBroadcastStream(),
+        ),
+      );
     } catch (e, st) {
       request.fail(e, st);
     } finally {
@@ -263,7 +310,7 @@ class StreamAudioCacheSource extends StreamAudioSource {
 
   HttpClient _createHttpClient() {
     // 继承 main.dart 的 HttpOverrides.global（SSL 忽略开关全局生效）
-    final client = HttpClient();
+    final client = HttpClient()..connectionTimeout = _readTimeout;
     // 不自动解压，保证缓存字节与线上字节一致，sourceLength/contentLength 与文件相符
     client.autoUncompress = false;
     return client;
@@ -284,16 +331,24 @@ class StreamAudioCacheSource extends StreamAudioSource {
       );
     }
 
+    if (_downloadCompleter.isCompleted) {
+      await downloadDone;
+      throw StateError('Completed audio cache is no longer available');
+    }
+
     final req = _ByteRangeRequest(start, end);
     _requests.add(req);
     _ensureDownload();
     final resp = await req.future;
     // 保持一个监听者使广播流保持活跃；流出错时 fail 在途请求避免悬挂
-    resp.stream.listen((_) {}, onError: (Object e, StackTrace st) {
-      for (final r in _requests) {
-        r.fail(e, st);
-      }
-    });
+    resp.stream.listen(
+      (_) {},
+      onError: (Object e, StackTrace st) {
+        for (final r in _requests) {
+          r.fail(e, st);
+        }
+      },
+    );
     return resp;
   }
 

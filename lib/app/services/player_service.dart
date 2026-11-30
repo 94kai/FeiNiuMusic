@@ -14,6 +14,7 @@ import 'package:signals/signals.dart';
 import 'db/dao/song_dao.dart';
 import 'audio/stream_cache_service.dart';
 import 'cast/dlna_cast_service.dart';
+import 'debug_log_service.dart';
 import 'feiniu/api_client.dart';
 import 'feiniu/api_models.dart';
 import 'feiniu/auth_service.dart';
@@ -26,6 +27,7 @@ import 'player/media_kit_engine.dart';
 import 'player/playback_router.dart';
 import 'player/player_engine.dart';
 import 'player/playback_session_store.dart';
+import 'player/queue_page_fill.dart';
 import 'player/tail_stall_watchdog.dart';
 import 'stats_service.dart';
 import 'listening_recorder_service.dart';
@@ -757,7 +759,17 @@ class PlayerService with WidgetsBindingObserver {
         if (logicalIdx != expectedLogical) return;
       }
       final logicalIdx = _activeRunStart + idx;
-      if (logicalIdx >= queue.value.length) return;
+      final songs = queue.value;
+      if (logicalIdx < 0 || logicalIdx >= songs.length) return;
+      final song = songs[logicalIdx];
+      // 引擎在已加载的队列内切歌时不会重新解析播放源。
+      // 只为实际切到的曲目补交缓存任务，不为整个队列下载。
+      if (identical(engine, _mediaKitEngine) &&
+          currentSong.value?.id != song.id &&
+          !song.isCue &&
+          FeiNiuApiClient.instance.baseUrl.isNotEmpty) {
+        StreamCacheService.instance.cacheSong(song);
+      }
       _activateSong(logicalIdx);
       final list = queue.value;
       // 切歌时扩展队列（顺序/单曲模式）：每次切到新歌，若队列快播完就请求
@@ -806,10 +818,12 @@ class PlayerService with WidgetsBindingObserver {
         ? null
         : _transcodeHlsSources.remove(curSong.id);
     if (curSong != null && activeHls != null) {
-      StreamCacheService.instance.cacheTranscodedSong(
-        curSong.id,
-        activeHls.codec,
-        activeHls.url,
+      unawaited(
+        StreamCacheService.instance.cacheTranscodedSong(
+          curSong.id,
+          activeHls.codec,
+          activeHls.url,
+        ),
       );
     }
     playbackTranscodeCodec.value = null;
@@ -1291,9 +1305,17 @@ class PlayerService with WidgetsBindingObserver {
           song: song,
         );
         if (existing != null) {
+          if (waitForLocal) _logAudioCacheSong(song, 'media_kit local hit');
           return mk.Media(existing.path);
         }
-      } catch (_) {}
+      } catch (error) {
+        if (waitForLocal) {
+          _logAudioCacheSong(
+            song,
+            'media_kit local lookup failed type=${error.runtimeType}',
+          );
+        }
+      }
     }
 
     // 2) 默认：直连原始文件流（mpv 用 FFmpeg 原生解码 DSF/APE/WMA…）。
@@ -1310,7 +1332,11 @@ class PlayerService with WidgetsBindingObserver {
     // 队列一次性排入下载，DSD 大文件会让待下载任务长期积压。
     // CUE 整轨曲目跳过下载（否则每首各缓存一份整轨镜像）。
     if (waitForLocal && !isCue && StreamCacheService.instance.isEnabled) {
+      _logAudioCacheSong(song, 'media_kit local miss; request download');
       StreamCacheService.instance.cacheSong(song);
+    } else if (waitForLocal) {
+      final reason = isCue ? 'cue' : 'disabled';
+      _logAudioCacheSong(song, 'media_kit skip download reason=$reason');
     }
     if (isCue && cueOffset != null) {
       final offset = Duration(milliseconds: cueOffset);
@@ -1318,6 +1344,23 @@ class PlayerService with WidgetsBindingObserver {
       return mk.Media(uri, start: offset, end: end, httpHeaders: headers);
     }
     return mk.Media(uri, httpHeaders: headers);
+  }
+
+  static final _cacheLogSensitiveMetadata = RegExp(
+    r'[/\\]|\b(?:password|passwd|token|authorization|cookie)\s*[:=]',
+    caseSensitive: false,
+  );
+
+  void _logAudioCacheSong(SongEntity song, String event) {
+    if (!DebugLogService.instance.enabled.value) return;
+    String safeMetadata(String value) =>
+        _cacheLogSensitiveMetadata.hasMatch(value)
+        ? '"[redacted]"'
+        : jsonEncode(value);
+    DebugLogService.instance.add(
+      '[AudioCache] $event id=${safeMetadata(song.id)} '
+      'title=${safeMetadata(song.title)}',
+    );
   }
 
   Future<void> _applyEngineVolume(PlayerEngine engine) async {
@@ -1363,13 +1406,21 @@ class PlayerService with WidgetsBindingObserver {
     int startIndex, {
     PlaybackMode? mode,
     String? roamChainId,
+  }) => _playQueue(songs, startIndex, mode: mode, roamChainId: roamChainId);
+
+  Future<void> _playQueue(
+    List<SongEntity> songs,
+    int startIndex, {
+    PlaybackMode? mode,
+    String? roamChainId,
+    void Function(int generation)? onPlaybackStarted,
   }) async {
     // 递增队列代次必须在等待 _initFuture 之前：恢复流程（_restorePlaybackState）
     // 用 _queueGeneration 判断「用户是否已开始新的播放」来决定是否放弃恢复。
     // 若递增放在 await _initFuture 之后，恢复流程永远看不到用户点播放（playQueue
     // 还卡在等 _initFuture），会把旧会话队列加载进播放器，与用户刚选的队列并发
     // setAudioSources → just_audio 抛 PlayerInterruptedException（Loading interrupted）。
-    _queueGeneration++;
+    final generation = ++_queueGeneration;
     // 用户显式新建播放队列：清除本会话 media_kit「无法播放」黑名单，让
     // 偶发失败（网络抖动/服务器慢/音频设备瞬时不可用）的歌曲在重新点播时
     // 有机会再试，而不是整个会话内一直被跳过。升级标记
@@ -1382,6 +1433,7 @@ class PlayerService with WidgetsBindingObserver {
     // 等待初始化（含旧播放会话恢复）完成，避免 setAudioSources 与恢复流程
     // 并发交错导致播放器物理 loop/shuffle 状态被覆盖。
     await _initFuture;
+    if (generation != _queueGeneration) return;
     _clearRestoreSession();
     queueExtender = null;
     // 注意：显式用 this.roamId 强调这是成员字段赋值。历史上参数 roamId 曾
@@ -1397,10 +1449,7 @@ class PlayerService with WidgetsBindingObserver {
       // ignore: unnecessary_this
       this.roamId = roamChainId;
     }
-    final playable = songs
-        .where((s) => (s.uri ?? '').trim().isNotEmpty)
-        .where((s) => !_isDefinitelyNonAudio(s))
-        .toList();
+    final playable = songs.where(_isQueuePlayable).toList();
     if (playable.isEmpty) return;
     final targetId = startIndex >= 0 && startIndex < songs.length
         ? songs[startIndex].id
@@ -1436,12 +1485,15 @@ class PlayerService with WidgetsBindingObserver {
       final song = currentSong.value;
       if (song != null) {
         await DlnaCastService.instance.loadSong(song);
+        onPlaybackStarted?.call(generation);
       }
       return;
     }
 
     // 双引擎架构：计算引擎路由，只加载当前 run 到对应引擎。
-    _applyEngineKinds(await _computeEngineKinds(playable));
+    final computed = await _computeEngineKinds(playable);
+    if (generation != _queueGeneration) return;
+    _applyEngineKinds(computed);
 
     String? loadFailReason;
     Future<bool> loadCurrentRunOnce() async {
@@ -1465,6 +1517,7 @@ class PlayerService with WidgetsBindingObserver {
         } catch (_) {}
 
         final current = playable[actualIndex];
+        _logAudioCacheSong(current, 'queue retry: invalidate resolved source');
         _invalidateResolvedSource(current);
         await _resolvePlayableUri(current, forceRefresh: true);
         FeiNiuTranscodeService.instance.invalidate(current.id);
@@ -1483,6 +1536,7 @@ class PlayerService with WidgetsBindingObserver {
     }
 
     final ok = await loadCurrentRunOnce();
+    if (generation != _queueGeneration) return;
     if (!ok) {
       try {
         await _activeEngine.stop();
@@ -1509,9 +1563,14 @@ class PlayerService with WidgetsBindingObserver {
       await _applyPlaybackMode(targetMode);
     }
 
+    if (generation != _queueGeneration) return;
     try {
-      await _activeEngine.play();
+      final playback = _activeEngine.play();
+      // just_audio 的 play Future 在暂停或播放结束时才完成；填充不能等它。
+      onPlaybackStarted?.call(generation);
+      await playback;
     } catch (e) {
+      if (generation != _queueGeneration) return;
       try {
         await _activeEngine.stop();
       } catch (_) {}
@@ -1523,6 +1582,9 @@ class PlayerService with WidgetsBindingObserver {
     }
   }
 
+  bool _isQueuePlayable(SongEntity song) =>
+      (song.uri ?? '').trim().isNotEmpty && !_isDefinitelyNonAudio(song);
+
   /// 按队列上限自动填充后播放。
   ///
   /// **立即切歌**：先用已加载的 [initialSongs] 播放（`currentSong` 立刻更新、
@@ -1530,6 +1592,8 @@ class PlayerService with WidgetsBindingObserver {
   /// 延迟切换」的问题。队列填充改为后台异步进行：
   /// [fetchMore] 返回「第 (已加载页数 + page) 页」的歌曲列表（空列表表示
   /// 没有更多），闭包内写 `已加载页数 + page` 即可，且不应修改页面自身的分页状态。
+  /// [maxAdditionalPages] 用于已知总数的分页；[deduplicateById] 开启后，
+  /// 队列只计入不同 ID 的可播放歌曲，整页没有新歌曲时停止填充。
   /// 注意：填充拉取的数据只用于队列，不会回写页面列表。
   Future<void> playQueueFilledToLimit(
     List<SongEntity> initialSongs,
@@ -1537,18 +1601,42 @@ class PlayerService with WidgetsBindingObserver {
     PlaybackMode? mode,
     String? roamChainId,
     Future<List<SongEntity>> Function(int page)? fetchMore,
+    int? maxAdditionalPages,
+    bool deduplicateById = false,
   }) async {
+    if (initialSongs.isEmpty) return;
     final idx = startIndex >= 0 && startIndex < initialSongs.length
         ? startIndex
         : 0;
+    final (songs, selectedIndex) = deduplicateById
+        ? prepareUniqueQueue(initialSongs, idx, _isQueuePlayable)
+        : (initialSongs, idx);
+    if (songs.isEmpty) return;
     // 立即播放：点歌即切歌，currentSong 同步更新，不等后台填充。
-    await playQueue(initialSongs, idx, mode: mode, roamChainId: roamChainId);
-    // 后台异步填充队列到上限（不阻塞播放切换）。
-    if (fetchMore == null) return;
-    final cap = _queueCap;
-    if (initialSongs.length >= cap) return;
-    final gen = _queueGeneration;
-    unawaited(_fillQueueInBackground(initialSongs, fetchMore, cap, gen));
+    await _playQueue(
+      songs,
+      selectedIndex,
+      mode: mode,
+      roamChainId: roamChainId,
+      onPlaybackStarted: fetchMore == null
+          ? null
+          : (gen) {
+              if (gen != _queueGeneration) return;
+              final cap = _queueCap;
+              if (songs.length >= cap || maxAdditionalPages == 0) return;
+              // 后台异步填充队列到上限（不阻塞播放切换）。
+              unawaited(
+                _fillQueueInBackground(
+                  songs,
+                  fetchMore,
+                  cap,
+                  gen,
+                  maxPages: maxAdditionalPages,
+                  deduplicateById: deduplicateById,
+                ),
+              );
+            },
+    );
   }
 
   /// 后台分页填充队列到上限 [cap]。仅在队列代次未变（用户未切换播放）时
@@ -1558,22 +1646,32 @@ class PlayerService with WidgetsBindingObserver {
     List<SongEntity> base,
     Future<List<SongEntity>> Function(int page) fetchMore,
     int cap,
-    int gen,
-  ) async {
-    final acc = <SongEntity>[];
-    var page = 1;
-    while (base.length + acc.length < cap) {
-      try {
-        final next = await fetchMore(page++);
-        if (next.isEmpty) break;
-        acc.addAll(next);
-      } catch (_) {
-        break; // 网络/分页失败即停止填充，不影响已开始的播放
-      }
+    int gen, {
+    int? maxPages,
+    required bool deduplicateById,
+  }) async {
+    final songs = await collectQueuePages(
+      base: base,
+      fetchMore: fetchMore,
+      capacity: cap,
+      isCurrent: () => gen == _queueGeneration,
+      maxPages: maxPages,
+      isPlayableUnique: deduplicateById ? _isQueuePlayable : null,
+    );
+    if (songs.isEmpty || gen != _queueGeneration) return;
+    if (!deduplicateById) {
+      await _appendToQueue(songs, expectedGeneration: gen);
+      return;
     }
-    if (acc.isEmpty) return;
-    if (gen != _queueGeneration) return; // 用户已切换播放，丢弃本次填充
-    await _appendToQueue(acc);
+    // 用户可能在分页期间手动加歌；追加前再次检查当前队列。
+    final live = queue.value;
+    final remaining = _queueCap - live.length;
+    if (remaining <= 0) return;
+    final ids = live.map((song) => song.id).toSet();
+    await _appendToQueue(
+      songs.where((song) => ids.add(song.id)).take(remaining).toList(),
+      expectedGeneration: gen,
+    );
   }
 
   void _maybePrefetchByRemaining(Duration positionValue) {
@@ -1810,6 +1908,7 @@ class PlayerService with WidgetsBindingObserver {
 
   Future<void> stopAndClear() async {
     _debugLog('stopAndClear');
+    _queueGeneration++;
     _clearRestoreSession();
     queueExtender = null;
     roamId = null;
@@ -2029,6 +2128,10 @@ class PlayerService with WidgetsBindingObserver {
           return;
         }
         _mediaKitFailedSongIds.add(failedSong.id);
+        _logAudioCacheSong(
+          failedSong,
+          'media_kit retry: invalidate transcode state only',
+        );
         _quitTranscodeFor(failedSong.id);
         _applyEngineKinds(await _computeEngineKinds(list));
         await _activateLogicalIndex(
@@ -3834,7 +3937,10 @@ class PlayerService with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _appendToQueue(List<SongEntity> newSongs) async {
+  Future<void> _appendToQueue(
+    List<SongEntity> newSongs, {
+    int? expectedGeneration,
+  }) async {
     if (newSongs.isEmpty) return;
 
     final oldQueue = queue.value;
@@ -3853,7 +3959,11 @@ class PlayerService with WidgetsBindingObserver {
     queue.value = allSongs;
 
     // 重建引擎路由并重载当前 run（保持位置/播放态）。
-    _applyEngineKinds(await _computeEngineKinds(allSongs));
+    final computed = await _computeEngineKinds(allSongs);
+    if (expectedGeneration != null && expectedGeneration != _queueGeneration) {
+      return;
+    }
+    _applyEngineKinds(computed);
     try {
       await _activateLogicalIndex(newCurrentIdx, initialPosition: pos);
       if (wasPlaying && !_activeEngine.playing) {
@@ -3922,6 +4032,11 @@ class PlayerService with WidgetsBindingObserver {
       currentSong.value = song;
       StreamCacheService.instance.currentSongId = song.id;
       if (songChanged) {
+        if (!isCasting.value &&
+            _mediaKitEngine != null &&
+            identical(_activeEngine, _mediaKitEngine)) {
+          _logAudioCacheSong(song, 'media_kit activate');
+        }
         final restoredPosition = _restoreSessionForSong(song)?.position;
         position.value = restoredPosition ?? Duration.zero;
         bufferedPosition.value = Duration.zero;
@@ -4131,6 +4246,7 @@ class PlayerService with WidgetsBindingObserver {
     if (api.baseUrl.isNotEmpty) {
       // 播放出错重试时删除损坏/过期的缓存，强制走远端
       if (forceRefresh) {
+        _logAudioCacheSong(song, 'source refresh: invalidate audio-file cache');
         await StreamCacheService.instance.invalidate(song.id);
         FeiNiuTranscodeService.instance.invalidate(song.id);
       }
