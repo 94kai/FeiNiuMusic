@@ -15,6 +15,7 @@ import '../../app/utils/api_cache_manager.dart';
 import '../../app/utils/primary_tab_refresh_mixin.dart';
 import '../../app/theme/app_styles.dart';
 import '../library/library_detail_pages.dart';
+import '../songs/song_delete_dialog.dart';
 import '../songs/song_detail_sheet.dart';
 
 class FavoritePage extends StatefulWidget {
@@ -345,6 +346,17 @@ class _FavoritePageState extends State<FavoritePage>
       builder: (_) => SongDetailSheet(
         song: song,
         onUpdated: (_) => _load(forceRefresh: true),
+        onDelete: () => confirmSongDeletion(
+          context,
+          song,
+          onDeleted: () async {
+            _allSongs.value = _allSongs.value
+                .where((item) => item.id != song.id)
+                .toList();
+            _applyFilter();
+            await _load(forceRefresh: true);
+          },
+        ),
         onOpenArtist: (name) {
           final artistGuid = song.firstArtistGuid;
           if (artistGuid != null) {

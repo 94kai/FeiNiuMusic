@@ -154,6 +154,54 @@ void main() {
     await _pumpRequests(tester);
   });
 
+  for (final permanent in [false, true]) {
+    testWidgets('search deletion refreshes results (permanent: $permanent)', (
+      tester,
+    ) async {
+      await openSearch(tester);
+      await tester.enterText(find.byType(TextField), 'query');
+      await tester.pump(const Duration(milliseconds: 300));
+      await _pumpRequests(tester);
+      for (final request in requests) {
+        request.complete(title: '待删除歌曲');
+      }
+      await _pumpRequests(tester);
+      expect(requests, hasLength(3));
+
+      await tester.longPress(find.text('待删除歌曲'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      final delete = find.text('删除歌曲');
+      await tester.ensureVisible(delete);
+      await tester.tap(delete);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(requests, hasLength(3));
+
+      await tester.tap(find.text(permanent ? '删除文件' : '仅移出音乐库'));
+      await _pumpRequests(tester);
+      final deletion = requests[3];
+      expect(deletion.options.uri.path, '/music/api/v1/folder-view/delete');
+      expect(deletion.options.method, 'POST');
+      expect(deletion.options.data, {
+        'trackGUIDs': ['待删除歌曲'],
+        'folderPaths': <String>[],
+        'isPermanent': permanent,
+      });
+      deletion.complete();
+      await _pumpRequests(tester);
+      final refresh = requests.skip(4).toList();
+      expect(refresh, hasLength(3));
+      for (final request in refresh) {
+        request.complete();
+      }
+      await _pumpRequests(tester);
+      expect(find.text('待删除歌曲'), findsNothing);
+      expect(find.text('没有匹配的结果'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+    });
+  }
+
   testWidgets('leaving search cancels active requests and a pending debounce', (
     tester,
   ) async {

@@ -13,6 +13,7 @@ import '../../app/state/song_state.dart';
 import '../../app/theme/app_styles.dart';
 import '../../components/index.dart';
 import '../library/library_detail_pages.dart';
+import '../songs/song_delete_dialog.dart';
 import '../songs/song_detail_sheet.dart';
 
 enum SearchCategory { all, song, album, artist }
@@ -381,7 +382,14 @@ class _SearchPageState extends State<SearchPage> {
                       context: context,
                       backgroundColor: Colors.transparent,
                       isScrollControlled: true,
-                      builder: (_) => SongDetailSheet(song: song),
+                      builder: (_) => SongDetailSheet(
+                        song: song,
+                        onDelete: () => confirmSongDeletion(
+                          context,
+                          song,
+                          onDeleted: _runSearch,
+                        ),
+                      ),
                     );
                   },
                 );

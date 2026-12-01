@@ -9,9 +9,7 @@ import 'package:signals_flutter/signals_flutter.dart' hide computed;
 
 import '../../app/router/app_page_route.dart';
 import '../../app/router/app_router.dart';
-import '../../app/services/audio/stream_cache_service.dart';
 import '../../app/services/feiniu/api_client.dart';
-import '../../app/services/feiniu/folder_service.dart';
 import '../../app/services/feiniu/track_service.dart';
 import '../../app/services/player_service.dart';
 import '../../app/state/settings_layout_state.dart';
@@ -23,6 +21,7 @@ import '../../components/index.dart';
 import '../search/search_page.dart';
 import '../library/library_detail_pages.dart';
 import '../library/folders_page.dart';
+import 'song_delete_dialog.dart';
 import 'song_detail_sheet.dart';
 
 /// 音乐库（原歌曲页面）- 从飞牛 API 分页加载并展示所有歌曲
@@ -691,7 +690,16 @@ class _SongsPageState extends State<SongsPage>
       builder: (_) => SongDetailSheet(
         song: song,
         onUpdated: (_) => _loadSongs(forceRefresh: true),
-        onDelete: () => _confirmDeleteSong(song),
+        onDelete: () => confirmSongDeletion(
+          context,
+          song,
+          onDeleted: () async {
+            _songs.value = _songs.value
+                .where((item) => item.id != song.id)
+                .toList();
+            await _loadSongs(forceRefresh: true);
+          },
+        ),
         onOpenArtist: (name) {
           final artistGuid = song.firstArtistGuid;
           if (artistGuid != null) {
@@ -717,80 +725,7 @@ class _SongsPageState extends State<SongsPage>
       ),
     );
   }
-
-  /// 删除歌曲：二次确认里选择「仅移出音乐库」或「移除并删除文件」。
-  ///
-  /// 走官方 `POST /folder-view/delete`；永久删除后顺带清掉本地流缓存，
-  /// 并把歌曲移出播放队列，避免继续播放已删文件。
-  Future<void> _confirmDeleteSong(SongEntity song) async {
-    final scheme = Theme.of(context).colorScheme;
-    final mode = await showDialog<_SongDeleteMode>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        icon: const Icon(Icons.delete_outline_rounded),
-        title: const Text('删除歌曲'),
-        content: Text(
-          song.isCue
-              ? '「${song.title}」将从音乐库及关联歌单中移除。\n\n'
-                    '仅移出音乐库会保留服务器上的文件；删除文件则无法恢复，'
-                    '且会连带影响同一 CUE 文件中的其他曲目。'
-              : '「${song.title}」将从音乐库及关联歌单中移除。\n\n'
-                    '仅移出音乐库会保留服务器上的文件；删除文件则无法恢复。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () =>
-                Navigator.of(dialogContext).pop(_SongDeleteMode.libraryOnly),
-            child: const Text('仅移出音乐库'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: scheme.error,
-              foregroundColor: scheme.onError,
-            ),
-            onPressed: () =>
-                Navigator.of(dialogContext).pop(_SongDeleteMode.withFile),
-            child: const Text('删除文件'),
-          ),
-        ],
-      ),
-    );
-    if (mode == null || !mounted) return;
-
-    final deleteFile = mode == _SongDeleteMode.withFile;
-    try {
-      await FeiNiuFolderService.instance.deleteTracks([
-        song.id,
-      ], deleteFile: deleteFile);
-    } catch (error) {
-      if (!mounted) return;
-      final message = error.toString().replaceFirst('Exception: ', '');
-      AppToast.show(context, '删除失败：$message', type: ToastType.error);
-      return;
-    }
-
-    await _player.removeSongsById([song.id]);
-    if (deleteFile) {
-      unawaited(StreamCacheService.instance.invalidate(song.id));
-    }
-    if (!mounted) return;
-
-    _songs.value = _songs.value.where((item) => item.id != song.id).toList();
-    AppToast.show(
-      context,
-      deleteFile ? '已移除并删除文件' : '已从音乐库移除',
-      type: ToastType.success,
-    );
-    await _loadSongs(forceRefresh: true);
-  }
 }
-
-/// 删除歌曲的两种方式：只移出音乐库，或连文件一起删除。
-enum _SongDeleteMode { libraryOnly, withFile }
 
 class _SongListTile extends StatelessWidget {
   final SongEntity song;

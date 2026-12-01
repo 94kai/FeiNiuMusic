@@ -13,6 +13,7 @@ import '../../app/state/song_state.dart';
 import '../../app/theme/app_styles.dart';
 import '../../app/utils/api_cache_manager.dart';
 import '../library/library_detail_pages.dart';
+import '../songs/song_delete_dialog.dart';
 import '../songs/song_detail_sheet.dart';
 
 class RecentPlaybackPage extends StatefulWidget {
@@ -62,7 +63,8 @@ class _RecentPlaybackPageState extends State<RecentPlaybackPage>
   }
 
   void _handleScroll() {
-    if (!_scrollController.hasClients || !_hasMore || _loadingMore.value) return;
+    if (!_scrollController.hasClients || !_hasMore || _loadingMore.value)
+      return;
     final maxScroll = _scrollController.position.maxScrollExtent;
     final offset = _scrollController.offset;
     if (maxScroll - offset < 400) {
@@ -147,7 +149,10 @@ class _RecentPlaybackPageState extends State<RecentPlaybackPage>
     const key = 'history-page1';
     // 断网兜底：先读本地持久缓存立即渲染，再后台刷新最新数据。
     try {
-      final cachedJson = await ApiCacheManager.instance.getPersisted(scope, key);
+      final cachedJson = await ApiCacheManager.instance.getPersisted(
+        scope,
+        key,
+      );
       if (cachedJson != null && mounted) {
         try {
           final cached = jsonDecode(cachedJson) as Map<String, dynamic>;
@@ -256,15 +261,15 @@ class _RecentPlaybackPageState extends State<RecentPlaybackPage>
       builder: (_) => SongDetailSheet(
         song: song,
         onUpdated: (_) => _loadHistory(),
+        onDelete: () =>
+            confirmSongDeletion(context, song, onDeleted: _loadHistory),
         onOpenArtist: (name) {
           final artistGuid = song.firstArtistGuid;
           if (artistGuid != null) {
             Navigator.of(context).push(
               MaterialPageRoute(
-                builder: (_) => ArtistDetailPage(
-                  artistName: name,
-                  artistGuid: artistGuid,
-                ),
+                builder: (_) =>
+                    ArtistDetailPage(artistName: name, artistGuid: artistGuid),
               ),
             );
           }
@@ -274,10 +279,8 @@ class _RecentPlaybackPageState extends State<RecentPlaybackPage>
           if (guid != null) {
             Navigator.of(context).push(
               MaterialPageRoute(
-                builder: (_) => AlbumDetailPage(
-                  albumName: name,
-                  albumGuid: guid,
-                ),
+                builder: (_) =>
+                    AlbumDetailPage(albumName: name, albumGuid: guid),
               ),
             );
           }
@@ -332,17 +335,17 @@ class _RecentPlaybackPageState extends State<RecentPlaybackPage>
                   onPressed: exitMultiSelect,
                 )
               : (useBottomNavigation || AppLayoutSettings.tvMode.value)
-                    ? null
-                    : IconButton(
-                        icon: Icon(
-                          useBottomNavigation
-                              ? Icons.arrow_back_rounded
-                              : Icons.menu_rounded,
-                        ),
-                        onPressed: useBottomNavigation
-                            ? () => Navigator.of(context).maybePop()
-                            : () => _scaffoldKey.currentState?.openDrawer(),
-                      ),
+              ? null
+              : IconButton(
+                  icon: Icon(
+                    useBottomNavigation
+                        ? Icons.arrow_back_rounded
+                        : Icons.menu_rounded,
+                  ),
+                  onPressed: useBottomNavigation
+                      ? () => Navigator.of(context).maybePop()
+                      : () => _scaffoldKey.currentState?.openDrawer(),
+                ),
           backgroundColor: Colors.transparent,
           elevation: 0,
           actions: isMultiSelecting
@@ -364,7 +367,9 @@ class _RecentPlaybackPageState extends State<RecentPlaybackPage>
                     onTap: toggleMultiSelect,
                   ),
                   IconButton(
-                    icon: Icon(_searchVisible ? Icons.search_off : Icons.search),
+                    icon: Icon(
+                      _searchVisible ? Icons.search_off : Icons.search,
+                    ),
                     onPressed: () {
                       setState(() {
                         _searchVisible = !_searchVisible;
@@ -459,41 +464,41 @@ class _RecentPlaybackPageState extends State<RecentPlaybackPage>
                   return Column(
                     children: [
                       Container(
-                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                          child: Row(
-                            children: [
-                              InkWell(
-                                borderRadius: BorderRadius.circular(16),
-                                onTap: () => _playShuffleFilled(),
-                                child: Padding(
-                                  padding: const EdgeInsets.only(right: 8),
-                                  child: Icon(
-                                    Icons.shuffle_rounded,
-                                    size: 18,
-                                    color: scheme.primary,
-                                  ),
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                        child: Row(
+                          children: [
+                            InkWell(
+                              borderRadius: BorderRadius.circular(16),
+                              onTap: () => _playShuffleFilled(),
+                              child: Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: Icon(
+                                  Icons.shuffle_rounded,
+                                  size: 18,
+                                  color: scheme.primary,
                                 ),
                               ),
-                              LoadMoreCountText(
-                                text: '共 ${_allSongs.value.length} 首',
-                                style: TextStyle(
-                                  color: scheme.onSurfaceVariant,
-                                  fontSize: 13,
-                                ),
-                                onTap: (_hasMore && _total > 0)
-                                    ? _showLoadMoreDialog
-                                    : null,
+                            ),
+                            LoadMoreCountText(
+                              text: '共 ${_allSongs.value.length} 首',
+                              style: TextStyle(
+                                color: scheme.onSurfaceVariant,
+                                fontSize: 13,
                               ),
-                            ],
-                          ),
+                              onTap: (_hasMore && _total > 0)
+                                  ? _showLoadMoreDialog
+                                  : null,
+                            ),
+                          ],
                         ),
-                        Expanded(
-                          child: RefreshIndicator(
-                            onRefresh: _loadHistory,
-                            child: ListView.builder(
-                              controller: _scrollController,
-                              physics: const AlwaysScrollableScrollPhysics(),
-                              padding: EdgeInsets.fromLTRB(16, 0, 16, 160),
+                      ),
+                      Expanded(
+                        child: RefreshIndicator(
+                          onRefresh: _loadHistory,
+                          child: ListView.builder(
+                            controller: _scrollController,
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            padding: EdgeInsets.fromLTRB(16, 0, 16, 160),
                             itemCount:
                                 songs.length + (_loadingMore.value ? 1 : 0),
                             itemBuilder: (context, index) {
@@ -580,7 +585,7 @@ class _RecentPlaybackPageState extends State<RecentPlaybackPage>
                         ),
                       ),
                       if (isMultiSelecting) buildMultiSelectBar(),
-                      ],
+                    ],
                   );
                 },
               ),
