@@ -30,6 +30,9 @@ class SongDetailSheet extends StatefulWidget {
   final ValueChanged<String>? onOpenAlbum;
   final VoidCallback? onOpenPlayerAppearanceSettings;
 
+  /// 覆盖默认删除操作；面板关闭后由调用方确认并执行。
+  final VoidCallback? onDelete;
+
   /// 额外操作项（如「移出最近播放」），渲染在「添加到歌单」之后。
   /// 由调用方决定是否传，避免所有入口都显示。
   final List<AppListTile>? extraActions;
@@ -49,6 +52,7 @@ class SongDetailSheet extends StatefulWidget {
     this.onOpenArtist,
     this.onOpenAlbum,
     this.onOpenPlayerAppearanceSettings,
+    this.onDelete,
     this.extraActions,
     this.showPlayerControls = false,
   });
@@ -311,26 +315,41 @@ class _SongDetailSheetState extends State<SongDetailSheet> {
                   }
                 },
               ),
-              if (widget.extraActions != null) ...widget.extraActions!,
-              AppListTile(
-                leading: Icon(
-                  Icons.delete_outline_rounded,
-                  color: theme.colorScheme.error,
+              if (widget.onDelete != null)
+                AppListTile(
+                  leading: Icon(
+                    Icons.delete_outline_rounded,
+                    color: theme.colorScheme.error,
+                  ),
+                  title: '删除歌曲',
+                  titleColor: theme.colorScheme.error,
+                  onTap: () {
+                    final nav = Navigator.of(context);
+                    nav.pop();
+                    widget.onDelete?.call();
+                  },
                 ),
-                title: '删除音乐',
-                titleColor: theme.colorScheme.error,
-                trailing: _deleting
-                    ? SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: theme.colorScheme.error,
-                        ),
-                      )
-                    : null,
-                onTap: _deleting ? null : _showDeleteOptions,
-              ),
+              if (widget.extraActions != null) ...widget.extraActions!,
+              if (widget.onDelete == null)
+                AppListTile(
+                  leading: Icon(
+                    Icons.delete_outline_rounded,
+                    color: theme.colorScheme.error,
+                  ),
+                  title: '删除音乐',
+                  titleColor: theme.colorScheme.error,
+                  trailing: _deleting
+                      ? SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: theme.colorScheme.error,
+                          ),
+                        )
+                      : null,
+                  onTap: _deleting ? null : _showDeleteOptions,
+                ),
               if (widget.onOpenPlayerAppearanceSettings != null)
                 AppListTile(
                   leading: const Icon(Icons.tune_rounded),
