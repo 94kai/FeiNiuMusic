@@ -17,7 +17,6 @@ import '../../../components/common/playing_bars.dart';
 import '../../../components/feedback/app_toast.dart';
 import '../../../components/player/lyric_preview.dart';
 import '../../library/library_detail_pages.dart';
-import '../../songs/song_delete_dialog.dart';
 import '../../songs/song_detail_sheet.dart';
 import 'player_audio_spec.dart';
 import 'player_background.dart';
@@ -575,7 +574,6 @@ class BottomActions extends StatelessWidget {
       isScrollControlled: true,
       builder: (_) => SongDetailSheet(
         song: song,
-        onDelete: () => confirmSongDeletion(context, song),
         // 播放器右下角「⋯」打开：显示音量/倍速/解码器等播放控制
         showPlayerControls: true,
         onOpenPlayerAppearanceSettings: () {
@@ -1534,7 +1532,6 @@ void showPosterSongDetailSheet(BuildContext context, PlayerService player) {
     isScrollControlled: true,
     builder: (_) => SongDetailSheet(
       song: song,
-      onDelete: () => confirmSongDeletion(context, song),
       // 海报模式底部「更多」：显示播放控制
       showPlayerControls: true,
       onOpenPlayerAppearanceSettings: () {

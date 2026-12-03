@@ -75,26 +75,6 @@ class FeiNiuFolderService {
     );
   }
 
-  /// 删除曲目。
-  ///
-  /// [deleteFile] 为 true 时连同服务器上的音频文件一起删除；为 false 时
-  /// 只从音乐库移除（文件保留，可再通过官方 recover 接口重新加入）。
-  /// 成功后清空目录缓存，避免文件夹视图仍显示已删曲目。
-  Future<void> deleteTracks(
-    List<String> trackGuids, {
-    required bool deleteFile,
-  }) async {
-    if (!available) {
-      throw StateError('请先登录飞牛音乐');
-    }
-    if (trackGuids.isEmpty) return;
-    await _api.deleteFolderViewTracks(
-      trackGuids,
-      isPermanent: deleteFile,
-    );
-    clearCache();
-  }
-
   /// 清空文件夹与共享库缓存。
   void clearCache() {
     _directoryCache.clear();

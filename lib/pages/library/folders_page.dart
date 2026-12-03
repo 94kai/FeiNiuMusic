@@ -12,7 +12,6 @@ import '../../app/services/player_service.dart';
 import '../../app/state/song_state.dart';
 import '../../app/utils/natural_sort.dart';
 import '../../components/index.dart';
-import '../songs/song_delete_dialog.dart';
 import '../songs/song_detail_sheet.dart';
 import 'library_detail_pages.dart';
 
@@ -971,11 +970,6 @@ class _FoldersPageState extends State<FoldersPage>
       builder: (_) => SongDetailSheet(
         song: song,
         onUpdated: (_) => _load(forceRefresh: true),
-        onDelete: () => confirmSongDeletion(
-          context,
-          song,
-          onDeleted: () => _load(forceRefresh: true),
-        ),
         onOpenArtist: (name) {
           final artistGuid = song.firstArtistGuid;
           if (artistGuid != null) {

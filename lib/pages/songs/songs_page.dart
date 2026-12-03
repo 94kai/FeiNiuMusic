@@ -21,7 +21,6 @@ import '../../components/index.dart';
 import '../search/search_page.dart';
 import '../library/library_detail_pages.dart';
 import '../library/folders_page.dart';
-import 'song_delete_dialog.dart';
 import 'song_detail_sheet.dart';
 
 /// 音乐库（原歌曲页面）- 从飞牛 API 分页加载并展示所有歌曲
@@ -690,16 +689,6 @@ class _SongsPageState extends State<SongsPage>
       builder: (_) => SongDetailSheet(
         song: song,
         onUpdated: (_) => _loadSongs(forceRefresh: true),
-        onDelete: () => confirmSongDeletion(
-          context,
-          song,
-          onDeleted: () async {
-            _songs.value = _songs.value
-                .where((item) => item.id != song.id)
-                .toList();
-            await _loadSongs(forceRefresh: true);
-          },
-        ),
         onOpenArtist: (name) {
           final artistGuid = song.firstArtistGuid;
           if (artistGuid != null) {
