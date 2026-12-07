@@ -36,29 +36,32 @@ class _CacheSettingsPageState extends State<CacheSettingsPage>
   late final _lyricsCacheSize = createSignal(0);
   late final _apiCacheCount = createSignal(0);
   late final _streamCacheSize = createSignal(0);
+  late final _retainedSize = createSignal(0);
   late final _cachedSongCount = createSignal(0);
   late final _loading = createSignal(true);
 
   @override
   void initState() {
     super.initState();
-    AppCacheSettings.ensureLoaded();
     _loadCacheSizes();
   }
 
   Future<void> _loadCacheSizes() async {
     _loading.value = true;
+    await AppCacheSettings.ensureLoaded();
     final artworkSize = await _getArtworkCacheSize();
     final lyricsSize = await _getLyricsCacheSize();
     final apiCount = await _getApiCacheCount();
     final cachedSongs = await StreamCacheService.instance.cachedFiles();
     final streamSize = await StreamCacheService.instance.totalSize();
+    final retainedSize = await StreamCacheService.instance.retainedSize();
     if (!mounted) return;
     _artworkCacheSize.value = artworkSize;
     _lyricsCacheSize.value = lyricsSize;
     _apiCacheCount.value = apiCount;
     _cachedSongCount.value = cachedSongs.length;
     _streamCacheSize.value = streamSize;
+    _retainedSize.value = retainedSize;
     _loading.value = false;
   }
 
@@ -194,19 +197,32 @@ class _CacheSettingsPageState extends State<CacheSettingsPage>
   Future<void> _clearStreamCache() async {
     final confirmed = await AppDialog.showConfirm(
       context,
-      title: '清除音乐缓存',
-      content: '确定要清除已缓存的音乐吗？下次播放需要重新下载。',
+      title: '清除临时音乐缓存',
+      content: '已保留的歌曲不会被清除。要删除它们，请前往「已缓存歌曲」。',
     );
     if (confirmed != true) return;
 
     _loading.value = true;
     try {
-      await StreamCacheService.instance.clearAll();
+      await StreamCacheService.instance.clearTemporary();
     } catch (_) {}
     if (!mounted) return;
     await _loadCacheSizes();
     if (!mounted) return;
-    AppToast.show(context, '音乐缓存已清除');
+    AppToast.show(context, '临时音乐缓存已清理');
+  }
+
+  Future<void> _setRetainCachedSongs(bool enabled) async {
+    if (_loading.value) return;
+    _loading.value = true;
+    try {
+      await AppCacheSettings.setRetainCachedSongs(enabled);
+      if (mounted) await _loadCacheSizes();
+    } catch (_) {
+      if (!mounted) return;
+      _loading.value = false;
+      AppToast.show(context, '无法保存设置，请重试');
+    }
   }
 
   String _formatSize(int bytes) {
@@ -282,7 +298,7 @@ class _CacheSettingsPageState extends State<CacheSettingsPage>
                   onTap: _loading.value ? null : _clearApiCache,
                 ),
                 AppSettingTile(
-                  title: '音乐缓存',
+                  title: '临时音乐缓存',
                   subtitle: _loading.value
                       ? '计算中...'
                       : '已缓存: ${_formatSize(_streamCacheSize.value)} / '
@@ -290,11 +306,27 @@ class _CacheSettingsPageState extends State<CacheSettingsPage>
                   trailing: const Icon(Icons.audiotrack_outlined),
                   onTap: _loading.value ? null : _clearStreamCache,
                 ),
+                AppSettingTile(
+                  title: '已保留的歌曲',
+                  subtitle: _loading.value
+                      ? '计算中...'
+                      : '占用空间: ${_formatSize(_retainedSize.value)}',
+                  trailing: const Icon(Icons.offline_pin_outlined),
+                ),
               ],
             ),
             AppSettingSection(
               title: '缓存设置',
               children: [
+                ValueListenableBuilder<bool>(
+                  valueListenable: AppCacheSettings.retainCachedSongs,
+                  builder: (_, on, _) => AppSettingSwitchTile(
+                    title: '保留已缓存歌曲',
+                    subtitle: '自动保留缓存完成的原始音频，不受临时缓存上限或系统清缓存影响。关闭后不会删除已保留的歌曲。',
+                    value: on,
+                    onChanged: _setRetainCachedSongs,
+                  ),
+                ),
                 ValueListenableBuilder<int>(
                   valueListenable: AppCacheSettings.cacheLimitMb,
                   builder: (_, limitMb, _) => AppSettingSlider(
@@ -304,7 +336,7 @@ class _CacheSettingsPageState extends State<CacheSettingsPage>
                     max: 5120,
                     divisions: 19,
                     valueText: _formatGb(limitMb),
-                    description: '超出上限时自动清理最旧的缓存。默认 1GB。',
+                    description: '仅限制临时缓存，超限时优先清理最旧的缓存。默认 1GB。',
                     onChanged: (v) =>
                         AppCacheSettings.setCacheLimitMb(v.round()),
                   ),

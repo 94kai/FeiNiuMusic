@@ -34,7 +34,9 @@ class StreamAudioCacheSource extends StreamAudioSource {
   final Map<String, String> headers;
 
   /// 下载完成后的最终文件
-  final File cacheFile;
+  File get cacheFile => _cacheFile;
+  File _cacheFile;
+  final File Function(File part, File destination)? publish;
 
   /// 下载中的临时文件（下载成功后被原子改名成 [cacheFile]）
   final File partFile;
@@ -63,9 +65,11 @@ class StreamAudioCacheSource extends StreamAudioSource {
     required this.songId,
     required this.uri,
     required this.headers,
-    required this.cacheFile,
+    required File cacheFile,
+    this.publish,
     super.tag,
-  }) : partFile = File('${cacheFile.path}.part'),
+  }) : _cacheFile = cacheFile,
+       partFile = File('${cacheFile.path}.part'),
        mimeFile = File('${cacheFile.path}.mime');
 
   bool get isDownloading => _downloading;
@@ -187,10 +191,9 @@ class StreamAudioCacheSource extends StreamAudioSource {
           (element) => element.controller.isClosed,
         );
 
-        if (_requests.isEmpty) continue;
-
-        // 请求已覆盖范围前的数据必须已落盘，openRead 才能读到
+        // 给后台下载也施加写入背压，磁盘满时停止读取远端。
         await sink.flush();
+        if (_requests.isEmpty) continue;
 
         final readyRequests = _requests
             .where((r) => r.start == null || r.start! < _progress)
@@ -254,7 +257,9 @@ class StreamAudioCacheSource extends StreamAudioSource {
       await sink.close();
       sink = null;
       _downloadStage = 'rename-part';
-      partFile.renameSync(cacheFile.path);
+      _cacheFile =
+          publish?.call(partFile, cacheFile) ??
+          partFile.renameSync(cacheFile.path);
       _completed = true;
       if (!_downloadCompleter.isCompleted) {
         _downloadCompleter.complete();
@@ -354,9 +359,10 @@ class StreamAudioCacheSource extends StreamAudioSource {
 
   String _readCachedMime() {
     try {
-      if (mimeFile.existsSync()) return mimeFile.readAsStringSync();
+      final publishedMime = File('${cacheFile.path}.mime');
+      if (publishedMime.existsSync()) return publishedMime.readAsStringSync();
     } catch (_) {}
-    return 'audio/mpeg';
+    return _contentType;
   }
 
   /// 本地实现 `Rx.concatEager` 语义（避免引入 rxdart 依赖）

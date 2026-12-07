@@ -11,12 +11,16 @@ class AppCacheSettings {
   static const String _prefsCacheLimitMb = 'audio_cache_limit_mb';
   static const String _prefsLegacyCacheLimitGb = 'audio_cache_limit_gb';
   static const String _prefsPrecacheNextSong = 'audio_precache_next_song';
+  static const String _prefsRetainCachedSongs = 'audio_retain_cached_songs';
 
   /// 缓存上限（MB）。默认 1024（1GB），最小 256（0.25GB），最大 5120（5GB）。
   static final ValueNotifier<int> cacheLimitMb = ValueNotifier(1024);
 
   /// 当前歌曲缓存完成后自动缓存下一首
   static final ValueNotifier<bool> precacheNextSong = ValueNotifier(true);
+
+  /// 完整原始音频自动存入持久化目录，不参与缓存淘汰。
+  static final ValueNotifier<bool> retainCachedSongs = ValueNotifier(false);
 
   static Future<void>? _loading;
 
@@ -37,8 +41,8 @@ class AppCacheSettings {
     }
     cacheLimitMb.value = mb.clamp(256, 5120);
 
-    precacheNextSong.value =
-        prefs.getBool(_prefsPrecacheNextSong) ?? true;
+    precacheNextSong.value = prefs.getBool(_prefsPrecacheNextSong) ?? true;
+    retainCachedSongs.value = prefs.getBool(_prefsRetainCachedSongs) ?? false;
   }
 
   /// 设置缓存上限（MB）。超限淘汰由 StreamCacheService 监听 [cacheLimitMb] 处理。
@@ -55,11 +59,18 @@ class AppCacheSettings {
     precacheNextSong.value = enabled;
   }
 
+  static Future<void> setRetainCachedSongs(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_prefsRetainCachedSongs, enabled);
+    retainCachedSongs.value = enabled;
+  }
+
   /// 测试用：重置懒加载与内存状态，使 ensureLoaded 可重新读取
   @visibleForTesting
   static void resetForTest() {
     _loading = null;
     cacheLimitMb.value = 1024;
     precacheNextSong.value = true;
+    retainCachedSongs.value = false;
   }
 }

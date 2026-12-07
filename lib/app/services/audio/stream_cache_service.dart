@@ -18,6 +18,7 @@ import 'cache_source.dart';
 /// - 缓存目录：`getTemporaryDirectory()/stream_cache/`（系统标准缓存目录，系统
 ///   空间不足时可自动清理）。迁移自旧的 `getApplicationSupportDirectory()/stream_cache/`
 ///   （app 私有目录，系统不会清）。首次进入新目录时把旧目录一次性清理掉。
+/// - 自动保留开启时，完整原始音频发布到独立 app-support 目录，不参与淘汰。
 /// - 注册表 `Map<songId, StreamAudioCacheSource>`：播放器与预缓存器**共享同一实例**，
 ///   保证每个缓存文件只有一个下载循环。
 /// - 淘汰：总量超限时按 mtime 删最旧**完整文件**，直到 ≤ 上限。保护当前播放歌曲与
@@ -27,6 +28,7 @@ class StreamCacheService {
 
   /// 当前使用的缓存目录名（位于系统缓存目录下）。
   static const String dirName = 'stream_cache';
+  static const String retainedDirName = 'retained_audio';
 
   /// 旧版缓存目录名（位于 app-support 目录下）。升级后首次运行清理一次，
   /// 由 [_prefsLegacyCleanupDone] 标记去重，只清一次。
@@ -46,6 +48,10 @@ class StreamCacheService {
   Directory? _dir;
   Future<void>? _initFuture;
   Future<void>? _staleCleanup;
+  Future<Directory?>? _retainedInit;
+  Directory? _retainedDir;
+  Future<void>? _retentionMigration;
+  final Set<String> _temporaryPlaybackPaths = {};
   final Set<String> _transcodeDownloads = {};
   final _cachedFilesRevision = ValueNotifier<int>(0);
 
@@ -61,6 +67,7 @@ class StreamCacheService {
 
   StreamCacheService._internal() {
     AppCacheSettings.cacheLimitMb.addListener(_onLimitChanged);
+    AppCacheSettings.retainCachedSongs.addListener(_onRetentionChanged);
   }
 
   /// 缓存是否开启（本方案缓存始终开启，默认 1GB 上限；`> 0` 即为开启）
@@ -68,11 +75,142 @@ class StreamCacheService {
 
   Future<Directory> _ensureDir() async {
     final dir = await _resolveDir();
+    if (!await dir.exists()) await dir.create(recursive: true);
     // 所有首次写入者共用同一个清理任务；后续不会扫到本次运行的在途文件。
     await (_staleCleanup ??= _cleanupStaleFiles(dir));
+    await migrateRetainedSongs();
     await evictIfNeeded();
     return dir;
   }
+
+  Future<Directory?> _resolveRetainedDir() => _retainedInit ??= () async {
+    try {
+      final support = await getApplicationSupportDirectory();
+      final dir = Directory(p.join(support.path, retainedDirName));
+      _retainedDir = dir;
+      return dir;
+    } catch (error) {
+      DebugLogService.instance.add(
+        '[AudioCache] retained-dir failed type=${error.runtimeType}',
+      );
+      return null;
+    }
+  }();
+
+  void _onRetentionChanged() {
+    if (AppCacheSettings.retainCachedSongs.value) {
+      _retentionMigration = (_retentionMigration ?? Future<void>.value()).then(
+        (_) => _migrateRetainedSongs(),
+      );
+    } else {
+      unawaited(evictIfNeeded());
+    }
+  }
+
+  static bool _isOriginalCache(String name) =>
+      !name.startsWith('tc_') &&
+      !name.endsWith('.part') &&
+      !name.endsWith('.mime') &&
+      name.lastIndexOf('.') > 0;
+
+  /// Import completed files without disrupting open or prepared playback sources.
+  Future<void> migrateRetainedSongs() async {
+    if (!AppCacheSettings.retainCachedSongs.value) return;
+    await (_retentionMigration ??= _migrateRetainedSongs());
+  }
+
+  Future<void> _migrateRetainedSongs() async {
+    if (!AppCacheSettings.retainCachedSongs.value) return;
+    try {
+      final retained = await _resolveRetainedDir();
+      if (retained == null) return;
+      final temp = await _resolveDir();
+      if (!await temp.exists()) return;
+      await retained.create(recursive: true);
+      await for (final entity in temp.list(followLinks: false)) {
+        if (!AppCacheSettings.retainCachedSongs.value) break;
+        final name = p.basename(entity.path);
+        if (entity is! File || !_isOriginalCache(name)) continue;
+        final target = File(p.join(retained.path, name));
+        final stem = _stemFromCacheName(name);
+        // Existing audio sources can still reopen the temporary path.
+        final keepOriginal =
+            _temporaryPlaybackPaths.contains(entity.path) ||
+            (currentSongId != null && safeCacheName(currentSongId!) == stem) ||
+            _sources.keys.any((id) => safeCacheName(id) == stem);
+        final staging = File('${target.path}.migration.part');
+        try {
+          if (target.existsSync() || entity.lengthSync() == 0) continue;
+          if (keepOriginal) {
+            final modified = await entity.lastModified();
+            await entity.copy(staging.path);
+            await staging.setLastModified(modified);
+            if (!entity.existsSync() ||
+                !AppCacheSettings.retainCachedSongs.value ||
+                target.existsSync()) {
+              continue;
+            }
+            staging.renameSync(target.path);
+          } else {
+            entity.renameSync(target.path);
+          }
+          _preserveMime(entity, target, keepOriginal: keepOriginal);
+        } on FileSystemException catch (error) {
+          _trace(
+            stem,
+            'retain-migration-failed errno=${error.osError?.errorCode}',
+          );
+        } finally {
+          try {
+            if (staging.existsSync()) staging.deleteSync();
+          } on FileSystemException catch (_) {}
+        }
+      }
+    } catch (error) {
+      DebugLogService.instance.add(
+        '[AudioCache] retain-migration failed type=${error.runtimeType}',
+      );
+    } finally {
+      _cachedFilesRevision.value++;
+    }
+  }
+
+  void _preserveMime(File from, File to, {bool keepOriginal = false}) {
+    final mime = File('${from.path}.mime');
+    try {
+      if (!mime.existsSync()) return;
+      if (keepOriginal) {
+        mime.copySync('${to.path}.mime');
+      } else {
+        mime.renameSync('${to.path}.mime');
+      }
+    } on FileSystemException catch (error) {
+      _trace(
+        p.basename(from.path),
+        'retain-mime-failed errno=${error.osError?.errorCode}',
+      );
+    }
+  }
+
+  File _publishOriginal(File part, File temporary) {
+    if (!AppCacheSettings.retainCachedSongs.value) {
+      return part.renameSync(temporary.path);
+    }
+    final retained = _retainedDir;
+    if (retained == null) {
+      throw FileSystemException('Retained audio directory is unavailable');
+    }
+    if (!retained.existsSync()) retained.createSync(recursive: true);
+    final saved = part.renameSync(
+      p.join(retained.path, p.basename(temporary.path)),
+    );
+    _preserveMime(temporary, saved);
+    return saved;
+  }
+
+  @visibleForTesting
+  File publishOriginalForTest(File part, File temporary) =>
+      _publishOriginal(part, temporary);
 
   /// 仅解析缓存目录（含建目录），不做任何扫描/淘汰维护。
   ///
@@ -103,11 +241,13 @@ class StreamCacheService {
 
   /// 测试用：注入缓存目录，跳过 getApplicationSupportDirectory 插件调用
   @visibleForTesting
-  Future<void> setDirectoryForTest(Directory dir) async {
+  Future<void> setDirectoryForTest(Directory dir, {Directory? retained}) async {
     if (!await dir.exists()) await dir.create(recursive: true);
     _dir = dir;
     _initFuture = Future<void>.value();
     _staleCleanup = null;
+    _retainedDir = retained;
+    _retainedInit = Future.value(retained);
   }
 
   @visibleForTesting
@@ -120,6 +260,10 @@ class StreamCacheService {
     _dir = null;
     _initFuture = null;
     _staleCleanup = null;
+    _retainedInit = null;
+    _retainedDir = null;
+    _retentionMigration = null;
+    _temporaryPlaybackPaths.clear();
     _transcodeDownloads.clear();
     currentSongId = null;
   }
@@ -209,12 +353,18 @@ class StreamCacheService {
 
   Future<String> _extensionFromMime(String songId) async {
     try {
-      await _resolveDir();
-      final mimeFile = File('${_cacheFileBaseFor(songId)}.mime');
-      if (await mimeFile.exists()) {
-        final mime = await mimeFile.readAsString();
-        final ext = _extensionForMime(mime);
-        if (ext != null) return ext;
+      final retained = await _resolveRetainedDir();
+      final temporary = _dir;
+      for (final path in [
+        if (retained != null)
+          p.join(retained.path, '${safeCacheName(songId)}.mp3.mime'),
+        if (temporary != null) '${_cacheFileBaseFor(songId)}.mime',
+      ]) {
+        final mimeFile = File(path);
+        if (await mimeFile.exists()) {
+          final ext = _extensionForMime(await mimeFile.readAsString());
+          if (ext != null) return ext;
+        }
       }
     } catch (_) {}
     return defaultExtension;
@@ -244,17 +394,27 @@ class StreamCacheService {
     String songId, {
     SongEntity? song,
     String? ext,
+    bool forPlayback = false,
   }) async {
     if (!isEnabled) return null;
-    await _resolveDir();
+    final retained = await _resolveRetainedDir();
+    Directory? temp;
+    try {
+      temp = await _resolveDir();
+    } on FileSystemException catch (error) {
+      _trace(songId, 'temporary-dir-failed errno=${error.osError?.errorCode}');
+    }
     final resolved =
         ext ?? (song != null ? await extensionForSong(song) : defaultExtension);
-    final file = _cacheFileFor(songId, resolved);
-    if (await file.exists()) return file;
-    // 兼容历史 `.mp3` 后缀缓存（改名前的旧文件）
-    if (resolved != 'mp3') {
-      final legacy = _cacheFileFor(songId, 'mp3');
-      if (await legacy.exists()) return legacy;
+    for (final dir in <Directory>[?retained, ?temp]) {
+      for (final extension in [resolved, if (resolved != 'mp3') 'mp3']) {
+        final file = File(
+          p.join(dir.path, '${safeCacheName(songId)}.$extension'),
+        );
+        if (!file.existsSync()) continue;
+        if (forPlayback && dir == temp) _temporaryPlaybackPaths.add(file.path);
+        return file;
+      }
     }
     return null;
   }
@@ -382,18 +542,16 @@ class StreamCacheService {
       uri: Uri.parse(resolved.url),
       headers: resolved.headers,
       cacheFile: _cacheFileFor(song.id, ext),
+      publish: _publishOriginal,
     );
     _sources[song.id] = source;
     // 下载完成（无论成败）后移出注册表并尝试淘汰
     unawaited(
-      source.downloadDone.then(
-        (_) {
-          _onSourceFinished(song.id);
-          // downloadDone succeeds only after the .part file is renamed.
-          _cachedFilesRevision.value++;
-        },
-        onError: (_) => _onSourceFinished(song.id),
-      ),
+      source.downloadDone.then((_) {
+        _onSourceFinished(song.id);
+        // downloadDone succeeds only after the .part file is renamed.
+        _cachedFilesRevision.value++;
+      }, onError: (_) => _onSourceFinished(song.id)),
     );
     return source;
   }
@@ -403,7 +561,7 @@ class StreamCacheService {
     unawaited(evictIfNeeded());
   }
 
-  /// 删除某首歌的缓存（完整文件 + .part + .mime），用于播放出错后的强制刷新
+  /// 删除某首歌的临时缓存，用于播放出错后的强制刷新。
   Future<void> invalidate(String songId) async {
     _trace(songId, 'invalidate');
     await _ensureDir();
@@ -607,6 +765,10 @@ class StreamCacheService {
         if (entity is! File) continue;
         final name = p.basename(entity.path);
         if (name.endsWith('.part') || name.endsWith('.mime')) continue;
+        if (AppCacheSettings.retainCachedSongs.value &&
+            _isOriginalCache(name)) {
+          continue;
+        }
         try {
           total += await entity.length();
         } catch (_) {
@@ -635,12 +797,19 @@ class StreamCacheService {
     var removedCompleteFile = false;
     for (final file in entries) {
       if (total <= limitBytes) break;
+      if (AppCacheSettings.retainCachedSongs.value &&
+          _isOriginalCache(p.basename(file.path))) {
+        continue;
+      }
       final stem = _stemFromCacheName(p.basename(file.path));
       try {
         final bytes = await file.length();
         total -= bytes;
         await file.delete();
-        if (!p.basename(file.path).startsWith('tc_')) removedCompleteFile = true;
+        _temporaryPlaybackPaths.remove(file.path);
+        if (!p.basename(file.path).startsWith('tc_')) {
+          removedCompleteFile = true;
+        }
         _trace(stem, 'cache-evicted reason=quota bytes=$bytes');
         // 顺带删除 .mime 旁路文件
         final mime = File('${file.path}.mime');
@@ -729,6 +898,23 @@ class StreamCacheService {
     }
   }
 
+  Future<int> retainedSize() async {
+    final dir = await _resolveRetainedDir();
+    if (dir == null) return 0;
+    var total = 0;
+    try {
+      if (!await dir.exists()) return 0;
+      await for (final file in dir.list(followLinks: false)) {
+        if (file is File && _isOriginalCache(p.basename(file.path))) {
+          total += (await file.stat()).size;
+        }
+      }
+    } on FileSystemException catch (error) {
+      _trace('retained', 'size-failed errno=${error.osError?.errorCode}');
+    }
+    return total;
+  }
+
   /// 已完整落盘的原始流缓存清单（按缓存时间倒序）。
   ///
   /// 只统计能本地播放的原始流文件（`<safeId>.<ext>`）：`.part`/`.mime` 旁路
@@ -743,51 +929,61 @@ class StreamCacheService {
       logs.add('[AudioCache] disk-scan skipped reason=disabled');
       return const [];
     }
-    Directory dir;
+    final dirs = <Directory>[];
+    await migrateRetainedSongs();
+    final retained = await _resolveRetainedDir();
+    if (retained != null) dirs.add(retained);
     try {
-      dir = await _resolveDir();
+      dirs.add(await _resolveDir());
     } catch (error) {
       logs.add(
         '[AudioCache] disk-scan resolve-failed error=${error.runtimeType}',
       );
-      return const [];
     }
     final files = <CachedAudioFile>[];
+    final seen = <String>{};
     var parts = 0;
     var transcodes = 0;
     var statFailures = 0;
-    try {
-      await for (final entity in dir.list(followLinks: false)) {
-        if (entity is! File) continue;
-        final name = p.basename(entity.path);
-        if (name.endsWith('.part')) {
-          parts++;
-          continue;
+    for (final dir in dirs) {
+      try {
+        if (!await dir.exists()) continue;
+        await for (final entity in dir.list(followLinks: false)) {
+          if (entity is! File) continue;
+          final name = p.basename(entity.path);
+          if (name.endsWith('.part')) {
+            parts++;
+            continue;
+          }
+          if (name.endsWith('.mime')) continue;
+          if (name.startsWith('tc_')) {
+            transcodes++;
+            continue;
+          }
+          if (!_isOriginalCache(name) || seen.contains(name)) continue;
+          final dot = name.lastIndexOf('.');
+          try {
+            final stat = await entity.stat();
+            if (stat.type != FileSystemEntityType.file || stat.size == 0) {
+              continue;
+            }
+            seen.add(name);
+            files.add(
+              CachedAudioFile(
+                songId: name.substring(0, dot),
+                extension: name.substring(dot + 1).toLowerCase(),
+                file: entity,
+                sizeBytes: stat.size,
+                cachedAt: stat.modified,
+              ),
+            );
+          } catch (_) {
+            statFailures++;
+          }
         }
-        if (name.endsWith('.mime')) continue;
-        if (name.startsWith('tc_')) {
-          transcodes++;
-          continue;
-        }
-        final dot = name.lastIndexOf('.');
-        if (dot <= 0) continue;
-        try {
-          final stat = await entity.stat();
-          files.add(
-            CachedAudioFile(
-              songId: name.substring(0, dot),
-              extension: name.substring(dot + 1).toLowerCase(),
-              file: entity,
-              sizeBytes: stat.size,
-              cachedAt: stat.modified,
-            ),
-          );
-        } catch (_) {
-          statFailures++;
-        }
+      } catch (error) {
+        logs.add('[AudioCache] disk-scan failed error=${error.runtimeType}');
       }
-    } catch (error) {
-      logs.add('[AudioCache] disk-scan failed error=${error.runtimeType}');
     }
     logs.add(
       '[AudioCache] disk-scan complete=${files.length} parts=$parts '
@@ -800,30 +996,49 @@ class StreamCacheService {
   /// 删除一份原始流缓存（连同它的 `.mime`/`.part` 旁路文件）。
   /// 转码缓存不动，由 [invalidate] 负责整套清理。
   Future<void> deleteCachedFile(CachedAudioFile entry) async {
-    final candidates = <File>[
-      entry.file,
-      File('${entry.file.path}.mime'),
-      File('${entry.file.path}.part'),
-    ];
-    for (final file in candidates) {
-      try {
-        if (await file.exists()) await file.delete();
-      } catch (_) {}
+    await _retentionMigration;
+    final name = p.basename(entry.file.path);
+    final paths = <String>{entry.file.path};
+    final retained = await _resolveRetainedDir();
+    if (retained != null) paths.add(p.join(retained.path, name));
+    try {
+      paths.add(p.join((await _resolveDir()).path, name));
+    } catch (_) {}
+    for (final path in paths) {
+      _temporaryPlaybackPaths.remove(path);
+      for (final suffix in ['', '.mime', '.part', '.migration.part']) {
+        try {
+          final file = File('$path$suffix');
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+      }
     }
     _formatExtensions.remove(entry.songId);
   }
 
-  /// 清空全部音频缓存（保留目录本身）
-  Future<void> clearAll() async {
+  /// 清空临时音频缓存，不删除持久化保留的歌曲。
+  Future<void> clearTemporary() async {
     try {
-      await _ensureDir();
-      _sources.clear();
-      await for (final entity in _dir!.list(followLinks: false)) {
+      await migrateRetainedSongs();
+      final dir = await _resolveDir();
+      if (!await dir.exists()) return;
+      final activeNames = _sources.keys.map(safeCacheName).toSet();
+      await for (final entity in dir.list(followLinks: false)) {
+        final name = p.basename(entity.path);
+        final audioName = name.endsWith('.part') || name.endsWith('.mime')
+            ? p.withoutExtension(name)
+            : name;
+        if (_transcodeDownloads.contains(p.join(dir.path, audioName)) ||
+            activeNames.contains(_stemFromCacheName(audioName))) {
+          continue;
+        }
         try {
           await entity.delete(recursive: true);
+          _temporaryPlaybackPaths.remove(entity.path);
         } catch (_) {}
       }
     } catch (_) {}
+    _cachedFilesRevision.value++;
   }
 }
 

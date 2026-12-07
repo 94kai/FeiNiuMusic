@@ -1303,6 +1303,7 @@ class PlayerService with WidgetsBindingObserver {
         final existing = await StreamCacheService.instance.completeFileFor(
           song.id,
           song: song,
+          forPlayback: true,
         );
         if (existing != null) {
           if (waitForLocal) _logAudioCacheSong(song, 'media_kit local hit');
@@ -4052,6 +4053,15 @@ class PlayerService with WidgetsBindingObserver {
       }
       _warmupPlaybackSources(song, nextSong: _nextSongForIndex(list, idx));
       if (songChanged && StreamCacheService.instance.isEnabled) {
+        // 保留模式下 just_audio 直连播放，避免缓存写入失败影响播放。
+        if (AppCacheSettings.retainCachedSongs.value &&
+            !isCasting.value &&
+            !identical(_activeEngine, _mediaKitEngine) &&
+            !song.isCue &&
+            !_resolvedPlaybackCodecs.containsKey(song.id) &&
+            FeiNiuApiClient.instance.baseUrl.isNotEmpty) {
+          StreamCacheService.instance.cacheSong(song);
+        }
         unawaited(_precacheNextChained(song, list, idx));
       }
       if (songChanged && song.coverId != null && song.coverId!.isNotEmpty) {
@@ -4244,7 +4254,7 @@ class PlayerService with WidgetsBindingObserver {
     _transcodeHlsSources.remove(song.id);
     final api = FeiNiuApiClient.instance;
     if (api.baseUrl.isNotEmpty) {
-      // 播放出错重试时删除损坏/过期的缓存，强制走远端
+      // 重试时清理临时缓存并绕过保留文件，不自动删除用户保留的歌曲。
       if (forceRefresh) {
         _logAudioCacheSong(song, 'source refresh: invalidate audio-file cache');
         await StreamCacheService.instance.invalidate(song.id);
@@ -4271,10 +4281,11 @@ class PlayerService with WidgetsBindingObserver {
         if (forcedSource != null) return forcedSource;
       }
 
-      if (!isCue && StreamCacheService.instance.isEnabled) {
+      if (!forceRefresh && !isCue && StreamCacheService.instance.isEnabled) {
         final complete = await StreamCacheService.instance.completeFileFor(
           song.id,
           song: song,
+          forPlayback: true,
         );
         if (complete != null) {
           return AudioSource.file(complete.path);
@@ -4293,7 +4304,9 @@ class PlayerService with WidgetsBindingObserver {
         if (hls != null) return hls;
       }
 
-      if (!isCue && StreamCacheService.instance.isEnabled) {
+      if (!isCue &&
+          StreamCacheService.instance.isEnabled &&
+          !AppCacheSettings.retainCachedSongs.value) {
         // 未缓存 → 缓存源（播放时边播边下载，缓存命中后次次秒播）。
         // sourceForSong 内部已用 resolveStreamUrl 预解析 302 最终地址。
         return StreamCacheService.instance.sourceForSong(song);
