@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../db/dao/song_dao.dart';
 import '../debug_log_service.dart';
 import '../feiniu/api_client.dart';
 import '../feiniu/transcode_service.dart';
@@ -413,10 +414,29 @@ class StreamCacheService {
         );
         if (!file.existsSync()) continue;
         if (forPlayback && dir == temp) _temporaryPlaybackPaths.add(file.path);
+        if (forPlayback && song != null) {
+          unawaited(_saveCachedSongMetadata(song, origin: 'playback-hit'));
+        }
         return file;
       }
     }
     return null;
+  }
+
+  Future<void> _saveCachedSongMetadata(
+    SongEntity song, {
+    required String origin,
+  }) async {
+    if (song.isCue || song.id.isEmpty) return;
+    try {
+      final inserted = await SongDao.instance.insertIfMissing(song);
+      if (inserted) _trace(song.id, 'cache-metadata-inserted origin=$origin');
+    } catch (error) {
+      _trace(
+        song.id,
+        'cache-metadata-save-failed origin=$origin type=${error.runtimeType}',
+      );
+    }
   }
 
   /// 转码缓存文件基础名（`tc_<safeId>_<codec>.mp4`）。
@@ -549,6 +569,11 @@ class StreamCacheService {
     unawaited(
       source.downloadDone.then((_) {
         _onSourceFinished(song.id);
+        final storage = source.cacheFile.parent.path == _retainedDir?.path
+            ? 'retained'
+            : 'temporary';
+        _trace(song.id, 'cache-published storage=$storage');
+        unawaited(_saveCachedSongMetadata(song, origin: 'download'));
         // downloadDone succeeds only after the .part file is renamed.
         _cachedFilesRevision.value++;
       }, onError: (_) => _onSourceFinished(song.id)),
@@ -652,11 +677,13 @@ class StreamCacheService {
       try {
         if (await completeFileFor(song.id, song: song) != null) {
           _trace(song.id, 'cache-hit existing-file');
+          await _saveCachedSongMetadata(song, origin: 'background-hit');
           return;
         }
         final source = await sourceForSong(song);
         if (source.isComplete) {
           _trace(song.id, 'cache-hit existing-file');
+          await _saveCachedSongMetadata(song, origin: 'background-hit');
           return;
         }
         await source.precache();

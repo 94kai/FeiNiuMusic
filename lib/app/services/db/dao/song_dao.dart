@@ -65,6 +65,23 @@ class SongDao {
     return added;
   }
 
+  /// Fills a missing record without overwriting edits or other library data.
+  Future<bool> insertIfMissing(SongEntity song) async {
+    final db = await DbHelper.instance.database;
+    final inserted = await db.transaction((txn) async {
+      await txn.insert(
+        DbConstants.tableSongs,
+        song.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      return (Sqflite.firstIntValue(await txn.rawQuery('SELECT changes()')) ??
+              0) >
+          0;
+    });
+    if (inserted) _publishChange();
+    return inserted;
+  }
+
   Future<int> countAll() async {
     final db = await DbHelper.instance.database;
     final result = await db.rawQuery(

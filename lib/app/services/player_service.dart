@@ -1266,7 +1266,21 @@ class PlayerService with WidgetsBindingObserver {
         await _mediaForSong(song, waitForLocal: waitForLocal),
       );
     }
-    return JustAudioItem(await _sourceForSong(song));
+    return JustAudioItem(
+      await _sourceForSong(song, cacheCurrent: waitForLocal),
+    );
+  }
+
+  @visibleForTesting
+  Future<void> prepareJustAudioSongForTest(
+    SongEntity song, {
+    required bool isCurrent,
+  }) async {
+    await _resolveEngineItem(
+      song,
+      EngineKind.justAudio,
+      waitForLocal: isCurrent,
+    );
   }
 
   /// media_kit 播放源。
@@ -4056,6 +4070,7 @@ class PlayerService with WidgetsBindingObserver {
         // 保留模式下 just_audio 直连播放，避免缓存写入失败影响播放。
         if (AppCacheSettings.retainCachedSongs.value &&
             !isCasting.value &&
+            _pendingLoadLogicalIndex == null &&
             !identical(_activeEngine, _mediaKitEngine) &&
             !song.isCue &&
             !_resolvedPlaybackCodecs.containsKey(song.id) &&
@@ -4249,7 +4264,12 @@ class PlayerService with WidgetsBindingObserver {
   Future<AudioSource> _sourceForSong(
     SongEntity song, {
     bool forceRefresh = false,
+    bool cacheCurrent = false,
   }) async {
+    void logRoute(String route) {
+      if (cacheCurrent) _logAudioCacheSong(song, 'just_audio route=$route');
+    }
+
     _resolvedPlaybackCodecs.remove(song.id);
     _transcodeHlsSources.remove(song.id);
     final api = FeiNiuApiClient.instance;
@@ -4278,7 +4298,10 @@ class PlayerService with WidgetsBindingObserver {
         transcodeFailed: _transcodeFailedSongIds.contains(song.id),
       )) {
         final forcedSource = await _transcodedSourceFor(song);
-        if (forcedSource != null) return forcedSource;
+        if (forcedSource != null) {
+          logRoute('forced-transcode');
+          return forcedSource;
+        }
       }
 
       if (!forceRefresh && !isCue && StreamCacheService.instance.isEnabled) {
@@ -4288,6 +4311,7 @@ class PlayerService with WidgetsBindingObserver {
           forPlayback: true,
         );
         if (complete != null) {
+          logRoute('local-original-cache');
           return AudioSource.file(complete.path);
         }
       }
@@ -4301,7 +4325,10 @@ class PlayerService with WidgetsBindingObserver {
           !_transcodeFailedSongIds.contains(song.id) &&
           !isForcedTranscode) {
         final hls = await _transcodedSourceFor(song);
-        if (hls != null) return hls;
+        if (hls != null) {
+          logRoute('transcode');
+          return hls;
+        }
       }
 
       if (!isCue &&
@@ -4309,12 +4336,29 @@ class PlayerService with WidgetsBindingObserver {
           !AppCacheSettings.retainCachedSongs.value) {
         // 未缓存 → 缓存源（播放时边播边下载，缓存命中后次次秒播）。
         // sourceForSong 内部已用 resolveStreamUrl 预解析 302 最终地址。
+        logRoute('stream-cache');
         return StreamCacheService.instance.sourceForSong(song);
       }
       // 直连（未启用缓存）：网盘音乐可能被服务器 302 反向代理到 CDN/内网
       // 地址，先预解析最终 URL（同源保留 Cookie / 跨主机剥离），避免
       // ExoPlayer 跟随重定向时认证头行为不可控导致 401 转圈。
       final resolved = await api.resolveStreamUrl(api.streamUrl(song.id));
+      // 新队列先更新 currentSong，首曲不能依赖 _activateSong 的 ID 变化。
+      // 只有实际选择的直连曲目启动后台下载，不为整个队列下载。
+      if (cacheCurrent &&
+          !forceRefresh &&
+          !isCue &&
+          AppCacheSettings.retainCachedSongs.value) {
+        logRoute('direct background-cache=requested');
+        StreamCacheService.instance.cacheSong(song);
+      } else {
+        final reason = isCue
+            ? 'cue'
+            : forceRefresh
+            ? 'refresh'
+            : 'disabled';
+        logRoute('direct background-cache=skipped reason=$reason');
+      }
       final streamUrl = resolved.url;
       final headers = resolved.headers;
       final base = AudioSource.uri(Uri.parse(streamUrl), headers: headers);
@@ -4335,6 +4379,7 @@ class PlayerService with WidgetsBindingObserver {
         end: Duration(milliseconds: (offsetMs ?? 0) + durationMs),
       );
     }
+    logRoute('local-file');
     final rawUri = (song.uri ?? '').trim();
     return AudioSource.file(rawUri);
   }

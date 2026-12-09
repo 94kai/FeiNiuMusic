@@ -6,6 +6,7 @@ import 'package:feiniu_music/app/services/db/db_constants.dart';
 import 'package:feiniu_music/app/services/db/db_helper.dart';
 import 'package:feiniu_music/app/services/feiniu/api_client.dart';
 import 'package:feiniu_music/app/services/player_service.dart';
+import 'package:feiniu_music/app/state/settings_cache_state.dart';
 import 'package:feiniu_music/app/state/song_state.dart';
 import 'package:feiniu_music/pages/settings/cached_songs_page.dart';
 import 'package:flutter/material.dart';
@@ -90,46 +91,137 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('publishing a complete download refreshes the open page', (
+  testWidgets(
+    'a complete download saves missing metadata and refreshes the page',
+    (tester) async {
+      final api = FeiNiuApiClient.instance;
+      final previousBaseUrl = api.baseUrl;
+      final song = _song('download-guid', 'Newly downloaded track');
+      final server = (await tester.runAsync(() async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((request) async {
+          final response = request.response;
+          if (request.headers.value(HttpHeaders.rangeHeader) == 'bytes=0-0') {
+            response.statusCode = HttpStatus.partialContent;
+            response.contentLength = 0;
+          } else {
+            response.headers.contentType = ContentType('audio', 'mpeg');
+            response.contentLength = 3;
+            response.add([1, 2, 3]);
+          }
+          await response.close();
+        });
+        await api.setBaseUrl('http://${server.address.address}:${server.port}');
+        return server;
+      }))!;
+      addTearDown(() async {
+        await server.close(force: true);
+        await api.setBaseUrl(previousBaseUrl);
+      });
+
+      await tester.pumpWidget(const MaterialApp(home: CachedSongsPage()));
+      await _expectEventually(tester, find.text('还没有缓存的歌曲'));
+
+      await tester.runAsync(() async {
+        final source = await cache.sourceForSong(song);
+        await source.precache().timeout(const Duration(seconds: 5));
+        expect(await source.cacheFile.exists(), isTrue);
+      });
+      await _expectEventually(tester, find.text('Newly downloaded track'));
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('a playback cache hit restores metadata without downloading', (
     tester,
   ) async {
-    final api = FeiNiuApiClient.instance;
-    final previousBaseUrl = api.baseUrl;
-    final song = _song('download-guid', 'Newly downloaded track');
-    final server = (await tester.runAsync(() async {
-      await dao.upsertSongs([song]);
+    final song = _song('old-cache', 'Recovered track');
+    final file = File(p.join(cacheDir.path, 'old-cache.mp3'));
+    await tester.runAsync(() => file.writeAsBytes([1, 2, 3]));
+    await tester.pumpWidget(const MaterialApp(home: CachedSongsPage()));
+    await _expectEventually(tester, find.text('还没有缓存的歌曲'));
+
+    await tester.runAsync(() async {
+      final hit = await cache.completeFileFor(
+        song.id,
+        song: song,
+        forPlayback: true,
+      );
+      expect(hit?.path, file.path);
+    });
+    await _expectEventually(tester, find.text('Recovered track'));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test(
+    'retention caches the selected direct song, not prepared neighbors',
+    () async {
+      final api = FeiNiuApiClient.instance;
+      final previousBaseUrl = api.baseUrl;
+      final retained = Directory(p.join(cacheDir.path, 'retained'));
+      await cache.setDirectoryForTest(cacheDir, retained: retained);
+      await AppCacheSettings.setRetainCachedSongs(true);
+      addTearDown(() => AppCacheSettings.setRetainCachedSongs(false));
+      final downloads = <String?>[];
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async {
+        await server.close(force: true);
+        await api.setBaseUrl(previousBaseUrl);
+      });
       server.listen((request) async {
         final response = request.response;
         if (request.headers.value(HttpHeaders.rangeHeader) == 'bytes=0-0') {
           response.statusCode = HttpStatus.partialContent;
           response.contentLength = 0;
-        } else {
-          response.headers.contentType = ContentType('audio', 'mpeg');
+        } else if (request.uri.path.endsWith('/stream')) {
+          downloads.add(request.uri.queryParameters['guid']);
           response.contentLength = 3;
           response.add([1, 2, 3]);
+        } else {
+          response.statusCode = HttpStatus.notFound;
         }
         await response.close();
       });
       await api.setBaseUrl('http://${server.address.address}:${server.port}');
-      return server;
-    }))!;
-    addTearDown(() async {
-      await server.close(force: true);
-      await api.setBaseUrl(previousBaseUrl);
-    });
+      final player = PlayerService.instance;
+      final selected = _song('selected', 'Selected track');
+      await player.prepareJustAudioSongForTest(
+        _song('neighbor', 'Neighbor track'),
+        isCurrent: false,
+      );
+      await player.prepareJustAudioSongForTest(selected, isCurrent: true);
+      for (var i = 0; i < 100; i++) {
+        if ((await dao.fetchByIds([selected.id])).isNotEmpty) break;
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(downloads, [selected.id]);
+      expect(
+        (await cache.cachedFiles()).single.file.parent.path,
+        retained.path,
+      );
+      expect(
+        (await dao.fetchByIds([selected.id])).single.title,
+        selected.title,
+      );
+    },
+  );
 
-    await tester.pumpWidget(const MaterialApp(home: CachedSongsPage()));
-    await _expectEventually(tester, find.text('还没有缓存的歌曲'));
+  test(
+    'filling cached metadata does not overwrite existing song edits',
+    () async {
+      final edited = _song('already-known', 'Edited title');
+      await dao.upsertSongs([edited]);
+      var changes = 0;
+      void onChange() => changes++;
+      dao.changes.addListener(onChange);
+      addTearDown(() => dao.changes.removeListener(onChange));
 
-    await tester.runAsync(() async {
-      final source = await cache.sourceForSong(song);
-      await source.precache().timeout(const Duration(seconds: 5));
-      expect(await source.cacheFile.exists(), isTrue);
-    });
-    await _expectEventually(tester, find.text('Newly downloaded track'));
-    await tester.pumpWidget(const SizedBox());
-  });
+      await dao.insertIfMissing(_song(edited.id, 'Old title from search'));
+
+      expect((await dao.fetchByIds([edited.id])).single.title, edited.title);
+      expect(changes, 0);
+    },
+  );
 
   testWidgets('shows cache timestamps and play counts on a narrow layout', (
     tester,

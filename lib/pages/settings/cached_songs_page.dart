@@ -142,6 +142,8 @@ class _CachedSongsPageState extends State<CachedSongsPage> {
   }
 
   Future<void> _scan() async {
+    final logs = DebugLogService.instance;
+    final unmatchedIds = logs.enabled.value ? <String>[] : null;
     List<CachedAudioFile> files;
     try {
       files = await _cache.cachedFiles();
@@ -170,6 +172,11 @@ class _CachedSongsPageState extends State<CachedSongsPage> {
       // 曲库已无这首歌（换账号/被删除）时无法播放，不展示。
       if (song == null) {
         unmatched++;
+        if (unmatchedIds != null &&
+            unmatchedIds.length < 8 &&
+            _diagnosticGuid.hasMatch(file.songId)) {
+          unmatchedIds.add(file.songId);
+        }
         continue;
       }
       if (song.isCue) {
@@ -201,12 +208,17 @@ class _CachedSongsPageState extends State<CachedSongsPage> {
     });
     // The list stays usable even if the optional stats query is slow or fails.
     unawaited(_loadPlayCounts(entries, songIds.toList()));
-    DebugLogService.instance.add(
+    logs.add(
       '[AudioCache] cached-songs scanned=${files.length} '
       'metadata=${bySafeId.length} unmatched=$unmatched cue=$cue '
-      'displayed=${entries.length}',
+      'displayed=${entries.length}'
+      '${unmatchedIds?.isNotEmpty == true ? ' unmatchedIds=${unmatchedIds!.join(',')}' : ''}',
     );
   }
+
+  static final _diagnosticGuid = RegExp(
+    r'^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$',
+  );
 
   Future<void> _loadPlayCounts(
     List<_CachedSongEntry> entries,

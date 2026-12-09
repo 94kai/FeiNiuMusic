@@ -53,4 +53,14 @@ void main() {
     expect(s.entries.value.first, contains('line 309'));
     expect(s.entries.value.last, contains('line 10'));
   });
+
+  test('关闭后不记录新诊断，但保留已记录内容', () async {
+    final s = DebugLogService.instance;
+    await s.setEnabled(true);
+    s.add('[AudioCache] before-off');
+    await s.setEnabled(false);
+    s.add('[AudioCache] after-off');
+    expect(s.exportText(), contains('before-off'));
+    expect(s.exportText(), isNot(contains('after-off')));
+  });
 }
